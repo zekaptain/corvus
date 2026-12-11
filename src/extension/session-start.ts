@@ -12,12 +12,12 @@
 
 import type { BridgePort } from "./bridge.ts";
 import { type SessionStartConfig, parseSessionStartEnvOverride } from "./config.ts";
-import type { OmpContext, OmpSessionEntry } from "./mapper.ts";
+import { type OmpContext, type OmpSessionEntry, projectOf } from "./mapper.ts";
 import type { FailureReporter } from "./sink.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
 
-export interface SessionContextResult {
+interface SessionContextResult {
   degraded?: boolean;
   reason?: string;
   retrieval_id?: string | null;
@@ -40,19 +40,29 @@ export interface SessionStartInjectionResult {
   };
 }
 
+export type SessionStartPreviewResult =
+  | { kind: "no_session"; status: SessionStartStatusSnapshot }
+  | { kind: "error"; code: string; message: string; status: SessionStartStatusSnapshot }
+  | { kind: "degraded"; reason: string; status: SessionStartStatusSnapshot }
+  | {
+      kind: "ok";
+      content: string | null;
+      retrievalId: string | null;
+      shownCount: number;
+      notShownCount: number;
+      maxChars: number;
+      status: SessionStartStatusSnapshot;
+    };
+
 const SAMPLE_UUID = "00000000-0000-0000-0000-000000000000";
 
-export function formatCitationFooter(retrievalId: string): string {
+function formatCitationFooter(retrievalId: string): string {
   return `\n\n[retrieval_id: ${retrievalId} — cite relied-upon memory IDs with cite]`;
 }
 
 const RESERVED_FOOTER_CHARS = formatCitationFooter(SAMPLE_UUID).length;
 
-export function isSessionStartEnabled(config: SessionStartConfig): boolean {
-  return parseSessionStartEnvOverride() ?? config.enabled;
-}
-
-export function computeBridgeMaxChars(configuredMaxChars: number): number {
+function computeBridgeMaxChars(configuredMaxChars: number): number {
   const maxChars = Math.max(1, Math.floor(configuredMaxChars));
   if (maxChars > RESERVED_FOOTER_CHARS + 32) {
     return maxChars - RESERVED_FOOTER_CHARS;
@@ -95,7 +105,7 @@ function trimToMaxChars(text: string, maxChars: number): string {
   return text.slice(0, maxChars);
 }
 
-export function composeInjectedContent(
+function composeInjectedContent(
   rawText: string,
   retrievalId: string | null | undefined,
   configuredMaxChars: number,
@@ -211,26 +221,64 @@ export class SessionStartInjector {
     return { enabled: this.config.enabled, source: "config" };
   }
 
+  private inspectBranchState(ctx: OmpContext | undefined): {
+    compactionEpoch: string;
+    alreadyInjectedOnBranch: boolean;
+  } {
+    const entries = getActiveBranchEntries(ctx);
+    let lastCompactionIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i]?.type === "compaction") {
+        lastCompactionIdx = i;
+        break;
+      }
+    }
+    const compactionEpoch =
+      lastCompactionIdx >= 0
+        ? entries[lastCompactionIdx]?.id?.trim() || `compaction-${lastCompactionIdx}`
+        : "root";
+    const entriesAfterCompaction =
+      lastCompactionIdx >= 0 ? entries.slice(lastCompactionIdx + 1) : entries;
+    const alreadyInjectedOnBranch = entriesAfterCompaction.some(
+      (entry) =>
+        entry?.type === "custom_message" && entry?.customType === CORVUS_MEMORY_CUSTOM_TYPE,
+    );
+    return { compactionEpoch, alreadyInjectedOnBranch };
+  }
+
+  private fetchSessionContext(sessionId: string, ctx: OmpContext | undefined) {
+    const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : undefined;
+    const bridgeMaxChars = computeBridgeMaxChars(this.config.maxChars);
+    return this.bridge.call<SessionContextResult>(
+      "session_context",
+      {
+        harnessSessionId: sessionId,
+        cwd,
+        project: projectOf(cwd),
+      },
+      {
+        max_chars: bridgeMaxChars,
+        max_items: this.config.maxItems,
+      },
+      {
+        timeoutMs: this.config.timeoutMs,
+      },
+    );
+  }
+
   statusSnapshot(sessionId?: string, ctx?: OmpContext): SessionStartStatusSnapshot {
-    const effective = this.effectiveEnabledState();
     const env = parseSessionStartEnvOverride();
+    const effective =
+      this.enabledOverride !== null
+        ? { enabled: this.enabledOverride, source: "override" as const }
+        : env !== undefined
+          ? { enabled: env, source: "env" as const }
+          : { enabled: this.config.enabled, source: "config" as const };
     const cleanSid =
       typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : undefined;
     let injectedInCurrentSession = cleanSid ? this.injectedSessions.has(cleanSid) : false;
     if (!injectedInCurrentSession && ctx) {
-      const entries = getActiveBranchEntries(ctx);
-      let lastCompactionIdx = -1;
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        if (entries[i]?.type === "compaction") {
-          lastCompactionIdx = i;
-          break;
-        }
-      }
-      const after = lastCompactionIdx >= 0 ? entries.slice(lastCompactionIdx + 1) : entries;
-      injectedInCurrentSession = after.some(
-        (entry) =>
-          entry?.type === "custom_message" && entry?.customType === CORVUS_MEMORY_CUSTOM_TYPE,
-      );
+      injectedInCurrentSession = this.inspectBranchState(ctx).alreadyInjectedOnBranch;
     }
     return {
       enabled: effective.enabled,
@@ -242,6 +290,58 @@ export class SessionStartInjector {
       configuredEnabled: this.config.enabled,
       envOverride: env ?? null,
       sessionOverride: this.enabledOverride,
+    };
+  }
+
+  async preview(ctx: OmpContext | undefined): Promise<SessionStartPreviewResult> {
+    const sessionId = getSessionId(ctx);
+    const status = this.statusSnapshot(sessionId, ctx);
+    if (!sessionId) {
+      return { kind: "no_session", status };
+    }
+
+    let res: Awaited<ReturnType<SessionStartInjector["fetchSessionContext"]>>;
+    try {
+      res = await this.fetchSessionContext(sessionId, ctx);
+    } catch (err) {
+      return {
+        kind: "error",
+        code: "internal_error",
+        message: err instanceof Error ? err.message : String(err),
+        status,
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        kind: "error",
+        code: res.error.code,
+        message: res.error.message,
+        status,
+      };
+    }
+
+    const data = res.result;
+    if (!data || data.degraded) {
+      const reason =
+        typeof data?.reason === "string" && data.reason.trim() ? data.reason : "ledger unreachable";
+      return { kind: "degraded", reason, status };
+    }
+
+    const retrievalId = data.retrieval_id ?? null;
+    const shownCount = typeof data.shown_count === "number" ? data.shown_count : 0;
+    const notShownCount = typeof data.not_shown_count === "number" ? data.not_shown_count : 0;
+    const rawText = typeof data.text === "string" ? data.text : "";
+    const content = composeInjectedContent(rawText, retrievalId, this.config.maxChars);
+
+    return {
+      kind: "ok",
+      content,
+      retrievalId,
+      shownCount,
+      notShownCount,
+      maxChars: this.config.maxChars,
+      status,
     };
   }
 
@@ -269,31 +369,13 @@ export class SessionStartInjector {
       return undefined;
     }
 
-    const entries = getActiveBranchEntries(ctx);
-    let lastCompactionIdx = -1;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      if (entries[i]?.type === "compaction") {
-        lastCompactionIdx = i;
-        break;
-      }
-    }
-
-    const compactionEpoch =
-      lastCompactionIdx >= 0
-        ? entries[lastCompactionIdx]?.id?.trim() || `compaction-${lastCompactionIdx}`
-        : "root";
+    const { compactionEpoch, alreadyInjectedOnBranch } = this.inspectBranchState(ctx);
     const dedupeKey = `${sessionId}:${compactionEpoch}`;
 
     if (this.attemptedEpochs.has(dedupeKey)) {
       return undefined;
     }
 
-    const entriesAfterCompaction =
-      lastCompactionIdx >= 0 ? entries.slice(lastCompactionIdx + 1) : entries;
-    const alreadyInjectedOnBranch = entriesAfterCompaction.some(
-      (entry) =>
-        entry?.type === "custom_message" && entry?.customType === CORVUS_MEMORY_CUSTOM_TYPE,
-    );
     if (alreadyInjectedOnBranch) {
       this.attemptedEpochs.add(dedupeKey);
       this.injectedSessions.add(sessionId);
@@ -301,21 +383,7 @@ export class SessionStartInjector {
     }
 
     try {
-      const bridgeMaxChars = computeBridgeMaxChars(this.config.maxChars);
-      const res = await this.bridge.call<SessionContextResult>(
-        "session_context",
-        {
-          harnessSessionId: sessionId,
-          cwd: ctx?.cwd,
-        },
-        {
-          max_chars: bridgeMaxChars,
-          max_items: this.config.maxItems,
-        },
-        {
-          timeoutMs: this.config.timeoutMs,
-        },
-      );
+      const res = await this.fetchSessionContext(sessionId, ctx);
 
       if (!res.ok) {
         if (!res.transportFailure && res.error.code !== "aborted" && res.error.code !== "closed") {
@@ -335,7 +403,7 @@ export class SessionStartInjector {
         return undefined;
       }
 
-      if (typeof data.text !== "string" || !data.text.trim()) {
+      if (typeof data.text !== "string") {
         return undefined;
       }
 
