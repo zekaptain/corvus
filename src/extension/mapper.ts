@@ -5,9 +5,27 @@
  * dependencies and be tested deterministically against recorded payload shapes.
  */
 
-export const AGENT_ID = "oh-my-pi";
+import { DEFAULT_AGENT_ID } from "./config.ts";
+import {
+  type OmpAgentInfo,
+  type OmpContentPart,
+  type OmpContext,
+  type OmpHookPayload,
+  type OmpMessage,
+  type OmpModelInfo,
+  type OmpSessionEntry,
+  projectOf,
+  readEntries,
+  readHeaderTimestamp,
+  readLeafId,
+  readSessionFile,
+  readSessionId,
+} from "./omp.ts";
+import { MEMORY_TOOL_NAMES } from "./tools.ts";
+
+export const AGENT_ID = DEFAULT_AGENT_ID;
 export const RECORD_VERSION = 1;
-export const CORVUS_NATIVE_TOOLS = new Set(["recall", "remember", "cite", "review", "status"]);
+export const CORVUS_NATIVE_TOOLS = new Set<string>(MEMORY_TOOL_NAMES);
 
 export type EventKind =
   | "session_start"
@@ -45,124 +63,6 @@ export interface CaptureRecord {
   seq?: number;
   session?: SessionInfo;
   attribution?: Record<string, unknown>;
-}
-
-export interface OmpAgentInfo {
-  kind?: string;
-  id?: string;
-  name?: string;
-  depth?: number;
-  parentId?: string;
-}
-
-export interface OmpModelInfo {
-  provider?: string;
-  id?: string;
-}
-
-export interface OmpSessionEntry {
-  type?: string;
-  id?: string;
-  parentId?: string | null;
-  timestamp?: string | number;
-  customType?: string;
-  message?: OmpMessage;
-}
-
-export interface OmpSessionHeader {
-  id?: string;
-  timestamp?: string | number;
-  cwd?: string;
-  parentSession?: string;
-  version?: number;
-}
-
-export interface OmpSessionManager {
-  getSessionId?: () => string | undefined;
-  getSessionFile?: () => string | undefined;
-  getEntries?: () => OmpSessionEntry[];
-  getBranch?: () => OmpSessionEntry[];
-  getLeafId?: () => string | null | undefined;
-  getHeader?: () => OmpSessionHeader | undefined;
-}
-
-export interface OmpContext {
-  cwd?: string;
-  mode?: string;
-  hasUI?: boolean;
-  ui?: {
-    notify?: (message: string, level?: string) => void;
-    setStatus?: (key: string, text: string) => void;
-  };
-  agent?: OmpAgentInfo;
-  model?: OmpModelInfo;
-  sessionManager?: OmpSessionManager;
-}
-
-export interface OmpContentPart {
-  type?: string;
-  text?: string;
-  thinking?: string;
-  id?: string;
-  name?: string;
-  arguments?: unknown;
-  mimeType?: string;
-}
-
-export interface OmpMessage {
-  role?: string;
-  content?: string | OmpContentPart[];
-  timestamp?: string | number;
-  completedAt?: string | number;
-  attribution?: string;
-  stopReason?: string;
-  errorMessage?: string;
-  model?: string;
-  provider?: string;
-  responseId?: string;
-  usage?: Record<string, unknown>;
-  toolCallId?: string;
-  toolName?: string;
-  isError?: boolean;
-  details?: Record<string, unknown>;
-  customType?: string;
-}
-
-export interface OmpCompactionEntry {
-  id?: string;
-  parentId?: string | null;
-  timestamp?: string | number;
-  summary?: string;
-  shortSummary?: string;
-  firstKeptEntryId?: string;
-  tokensBefore?: number;
-  tokensAfter?: number;
-  method?: string;
-  fromExtension?: boolean;
-}
-
-export interface OmpHookPayload {
-  type?: string;
-  reason?: string;
-  previousSessionFile?: string;
-  targetSessionFile?: string;
-  entryId?: string;
-  message?: OmpMessage;
-  toolName?: string;
-  toolCallId?: string;
-  input?: unknown;
-  turnIndex?: number;
-  turn_id?: number;
-  session_id?: string;
-  sessionId?: string;
-  last_assistant_message?: OmpMessage;
-  willContinue?: boolean;
-  awaitingAsyncWork?: boolean;
-  fromExtension?: boolean;
-  compactionEntry?: OmpCompactionEntry;
-  spawnKey?: string;
-  agent?: string;
-  invocationKind?: string;
 }
 
 interface PendingTransition {
@@ -217,18 +117,6 @@ export function toIsoTimestamp(value: unknown, fallback: () => string): string {
     }
   }
   return fallback();
-}
-
-export function projectOf(cwd: string | undefined): string | undefined {
-  if (!cwd) {
-    return undefined;
-  }
-  const trimmed = cwd.replace(/[\\/]+$/, "");
-  if (!trimmed) {
-    return undefined;
-  }
-  const parts = trimmed.split(/[\\/]/);
-  return parts[parts.length - 1] || undefined;
 }
 
 function stableJsonValue(value: unknown): unknown {
@@ -401,8 +289,8 @@ export class OmpMapper {
       return [];
     }
 
-    const entries = this.entriesOf(c);
-    const leafId = this.leafIdOf(c);
+    const entries = readEntries(c);
+    const leafId = readLeafId(c);
     const state = this.stateOf(hsid);
 
     if (c.agent?.id) {
@@ -884,7 +772,7 @@ export class OmpMapper {
     msg?: OmpMessage,
     startedAt?: string,
   ): SessionInfo {
-    const sessionFile = this.sessionFileOf(ctx);
+    const sessionFile = readSessionFile(ctx);
     const agent = ctx.agent;
     const sub = isSubagent(agent);
     const metadata = compactObject({
@@ -954,38 +842,7 @@ export class OmpMapper {
   }
 
   private sessionIdOf(payload: OmpHookPayload, ctx: OmpContext): string | undefined {
-    try {
-      const id = ctx.sessionManager?.getSessionId?.();
-      if (id) return id;
-    } catch {
-      // Ignore broken sessionManager in defensive host environments.
-    }
-    return payload.session_id || payload.sessionId || undefined;
-  }
-
-  private sessionFileOf(ctx: OmpContext): string | undefined {
-    try {
-      return ctx.sessionManager?.getSessionFile?.() || undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private leafIdOf(ctx: OmpContext): string | undefined {
-    try {
-      return ctx.sessionManager?.getLeafId?.() || undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private entriesOf(ctx: OmpContext): OmpSessionEntry[] {
-    try {
-      const list = ctx.sessionManager?.getEntries?.();
-      return Array.isArray(list) ? list : [];
-    } catch {
-      return [];
-    }
+    return readSessionId(ctx) || payload.session_id || payload.sessionId || undefined;
   }
 
   private hasConversationHistory(entries: OmpSessionEntry[]): boolean {
@@ -998,13 +855,9 @@ export class OmpMapper {
 
   private sessionStartTs(ctx: OmpContext, entries: OmpSessionEntry[], resumed: boolean): string {
     if (!resumed) {
-      try {
-        const headerTs = ctx.sessionManager?.getHeader?.()?.timestamp;
-        if (headerTs !== undefined) {
-          return toIsoTimestamp(headerTs, this.clock);
-        }
-      } catch {
-        // Optional method.
+      const headerTs = readHeaderTimestamp(ctx);
+      if (headerTs !== undefined) {
+        return toIsoTimestamp(headerTs, this.clock);
       }
       if (entries.length > 0 && entries[0]?.timestamp !== undefined) {
         return toIsoTimestamp(entries[0].timestamp, this.clock);

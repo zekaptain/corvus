@@ -6,7 +6,15 @@
  */
 
 import type { BridgeCallResult, BridgeOp, BridgePort } from "./bridge.ts";
-import { AGENT_ID, type OmpContext, projectOf } from "./mapper.ts";
+import { DEFAULT_AGENT_ID } from "./config.ts";
+import {
+  type OmpContext,
+  type OmpHost,
+  type OmpToolDefinition,
+  type OmpToolRegistrar,
+  type OmpToolResult,
+  readSessionRef,
+} from "./omp.ts";
 
 export const MEMORY_TOOL_NAMES = ["recall", "remember", "cite", "review", "status"] as const;
 export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
@@ -22,40 +30,9 @@ const TRUST_LEVELS = ["user", "agent", "tool"];
 // Human-only approval invariant: `approve` is intentionally omitted from the tool schema.
 const AGENT_REVIEW_ACTIONS = ["retire", "quarantine", "confirm", "flag_contradiction"];
 
-export interface OmpToolUpdate {
-  content: Array<{ type: "text"; text: string }>;
-  details?: unknown;
-}
-
-export interface OmpToolResult {
-  content: Array<{ type: "text"; text: string }>;
-  details?: Record<string, unknown>;
-  isError?: boolean;
-}
-
-export interface OmpToolDefinition {
-  name: string;
-  label: string;
-  description: string;
-  parameters: Record<string, unknown>;
-  promptSnippet?: string;
-  promptGuidelines?: string[];
-  execute: (
-    toolCallId: string,
-    params: Record<string, unknown>,
-    signal: AbortSignal | undefined,
-    onUpdate: ((partial: OmpToolUpdate) => void) | undefined,
-    ctx: OmpContext,
-  ) => Promise<OmpToolResult>;
-}
-
-export interface OmpToolRegistrar {
-  registerTool?: (definition: OmpToolDefinition) => void;
-}
-
 export interface ToolRegistrationOptions {
   toolTimeoutMs?: number;
-  onContext?: (ctx: OmpContext) => void;
+  host?: OmpHost;
   disabledReason?: string;
 }
 
@@ -88,25 +65,6 @@ function clampRecallLimit(value: unknown): number {
   return Math.max(1, Math.min(MAX_RECALL_LIMIT, raw));
 }
 
-function sessionFromContext(ctx: OmpContext | undefined): {
-  harnessSessionId?: string;
-  cwd?: string;
-  project?: string;
-} {
-  let harnessSessionId: string | undefined;
-  try {
-    const raw = ctx?.sessionManager?.getSessionId?.();
-    if (typeof raw === "string" && raw.trim()) {
-      harnessSessionId = raw.trim();
-    }
-  } catch {
-    // Broken sessionManager is handled below as a missing session id.
-  }
-  const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : undefined;
-  const project = projectOf(cwd);
-  return { harnessSessionId, cwd, project };
-}
-
 function compactRecord(input: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
@@ -129,10 +87,8 @@ async function callBridgeOrDegrade(
     session: { harnessSessionId: string; cwd?: string; project?: string },
   ) => OmpToolResult,
 ): Promise<OmpToolResult> {
-  if (ctx) {
-    options.onContext?.(ctx);
-  }
-  const session = sessionFromContext(ctx);
+  options.host?.rememberContext(ctx);
+  const session = readSessionRef(ctx);
   if (!session.harnessSessionId) {
     return jsonResult(
       {
@@ -439,9 +395,7 @@ export function buildToolDefinitions(
       },
     },
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
-      if (ctx) {
-        options.onContext?.(ctx);
-      }
+      options.host?.rememberContext(ctx);
       if (params?.action === "approve") {
         return jsonResult(
           {
@@ -488,7 +442,7 @@ export function buildToolDefinitions(
           {
             reachable: false,
             reason,
-            agent_id: AGENT_ID,
+            agent_id: DEFAULT_AGENT_ID,
             harness_session_id: session.harnessSessionId,
             project: session.project ?? null,
           },

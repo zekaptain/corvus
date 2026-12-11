@@ -17,15 +17,17 @@ import {
   AGENT_ID,
   CORVUS_NATIVE_TOOLS,
   type CaptureRecord,
-  type OmpAgentInfo,
-  type OmpContext,
-  type OmpHookPayload,
   OmpMapper,
-  type OmpSessionEntry,
   RECORD_VERSION,
   extractContentText,
   renderToolCall,
 } from "../src/extension/mapper.ts";
+import type {
+  OmpAgentInfo,
+  OmpContext,
+  OmpHookPayload,
+  OmpSessionEntry,
+} from "../src/extension/omp.ts";
 import { RecordSink, buildMemArgs } from "../src/extension/sink.ts";
 import { FakeSessionManager as BaseFakeSessionManager, FakePi } from "./helpers/fake-omp.ts";
 

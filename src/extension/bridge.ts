@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { DEFAULT_AGENT_ID, DEFAULT_TOOL_TIMEOUT_MS } from "./config.ts";
-import type { FailureReporter } from "./sink.ts";
+import type { FailureReporter } from "./omp.ts";
 
 export const DEFAULT_BRIDGE_AGENT_ID = DEFAULT_AGENT_ID;
 

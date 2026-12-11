@@ -11,7 +11,15 @@
  */
 
 import type { BridgePort, BridgeStatusSnapshot } from "./bridge.ts";
-import { type OmpContext, projectOf } from "./mapper.ts";
+import {
+  type OmpCommandCompletion,
+  type OmpCommandDefinition,
+  type OmpCommandRegistrar,
+  type OmpCommandResult,
+  type OmpContext,
+  OmpHost,
+  readSessionRef,
+} from "./omp.ts";
 import type { SessionStartInjector, SessionStartStatusSnapshot } from "./session-start.ts";
 import type { RecordSink, SinkStatusSnapshot } from "./sink.ts";
 
@@ -19,39 +27,13 @@ export const CORVUS_COMMAND_NAME = "corvus";
 export const CORVUS_COMMAND_CUSTOM_TYPE = "corvus-command";
 const DEFAULT_STATUS_TIMEOUT_MS = 2_000;
 
-export interface OmpCommandCompletion {
-  value: string;
-  label: string;
-}
-
-export interface OmpCommandResult {
-  content: string;
-}
-
-export interface OmpCommandDefinition {
-  description: string;
-  getArgumentCompletions?: (prefix: string) => OmpCommandCompletion[];
-  handler: (args: string, ctx?: OmpContext) => Promise<OmpCommandResult>;
-}
-
-export interface OmpCommandMessage {
-  customType: typeof CORVUS_COMMAND_CUSTOM_TYPE;
-  content: string;
-  display: boolean;
-}
-
-export interface OmpCommandRegistrar {
-  registerCommand?: (name: string, definition: OmpCommandDefinition) => void;
-  sendMessage?: (message: OmpCommandMessage) => void;
-}
-
 export interface CommandRegistrationOptions {
   sink: RecordSink | null;
   bridge: BridgePort | null;
   injector: SessionStartInjector | null;
+  host?: OmpHost;
   disabledReason?: string;
   statusTimeoutMs?: number;
-  onContext?: (ctx: OmpContext) => void;
 }
 
 const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
@@ -84,25 +66,6 @@ export function formatCorvusUsage(): string {
     "",
     "Note: Memory approval is terminal-only via `mem review`.",
   ].join("\n");
-}
-
-function sessionFromContext(ctx: OmpContext | undefined): {
-  harnessSessionId?: string;
-  cwd?: string;
-  project?: string;
-} {
-  let harnessSessionId: string | undefined;
-  try {
-    const raw = ctx?.sessionManager?.getSessionId?.();
-    if (typeof raw === "string" && raw.trim()) {
-      harnessSessionId = raw.trim();
-    }
-  } catch {
-    // Ignore broken sessionManager in defensive host environments.
-  }
-  const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : undefined;
-  const project = projectOf(cwd);
-  return { harnessSessionId, cwd, project };
 }
 
 function formatSinkSection(sinkSnap: SinkStatusSnapshot | null, disabledReason?: string): string[] {
@@ -160,6 +123,7 @@ function formatInjectionSection(snap: SessionStartStatusSnapshot | null): string
 }
 
 function emitOutput(
+  host: OmpHost,
   pi: OmpCommandRegistrar,
   ctx: OmpContext | undefined,
   content: string,
@@ -167,40 +131,23 @@ function emitOutput(
   level: "info" | "warning" = "info",
   uiStatus?: string,
 ): OmpCommandResult {
-  try {
-    pi.sendMessage?.({
-      customType: CORVUS_COMMAND_CUSTOM_TYPE,
-      content,
-      display: true,
-    });
-  } catch {
-    // Ignore host sendMessage errors.
-  }
-  try {
-    if (ctx?.hasUI && typeof ctx.ui?.notify === "function") {
-      ctx.ui.notify(summary, level);
-    }
-  } catch {
-    // Ignore host UI notification errors.
-  }
-  if (uiStatus !== undefined) {
-    try {
-      if (ctx?.hasUI && typeof ctx.ui?.setStatus === "function") {
-        ctx.ui.setStatus(CORVUS_COMMAND_NAME, uiStatus);
-      }
-    } catch {
-      // Ignore host UI setStatus errors.
-    }
-  }
-  return { content };
+  return host.emitCommandOutput(pi, ctx, {
+    customType: CORVUS_COMMAND_CUSTOM_TYPE,
+    content,
+    summary,
+    level,
+    statusKey: CORVUS_COMMAND_NAME,
+    uiStatus,
+  });
 }
 
 async function handleStatus(
+  host: OmpHost,
   pi: OmpCommandRegistrar,
   ctx: OmpContext | undefined,
   options: CommandRegistrationOptions,
 ): Promise<OmpCommandResult> {
-  const session = sessionFromContext(ctx);
+  const session = readSessionRef(ctx);
   const sinkSnap = options.sink ? options.sink.statusSnapshot() : null;
   const bridgeSnapBefore = options.bridge ? options.bridge.statusSnapshot() : null;
   const injSnap = options.injector
@@ -268,10 +215,11 @@ async function handleStatus(
   const sinkLabel = sinkSnap ? (sinkSnap.failed ? "failed" : "ok") : "disabled";
   const summary = `corvus: ledger=${ledgerReachable ? "reachable" : "unreachable"}, sink=${sinkLabel}, inject=${injSnap?.enabled ? "on" : "off"}`;
   const level = ledgerReachable && !sinkSnap?.failed ? "info" : "warning";
-  return emitOutput(pi, ctx, content, summary, level, statusBadge);
+  return emitOutput(host, pi, ctx, content, summary, level, statusBadge);
 }
 
 async function handleInjectPreview(
+  host: OmpHost,
   pi: OmpCommandRegistrar,
   ctx: OmpContext | undefined,
   options: CommandRegistrationOptions,
@@ -279,22 +227,22 @@ async function handleInjectPreview(
   if (!options.injector) {
     const reason = options.disabledReason ?? "memory bridge is disabled";
     const msg = `Session-start injection preview unavailable (${reason}).`;
-    return emitOutput(pi, ctx, msg, msg, "warning");
+    return emitOutput(host, pi, ctx, msg, msg, "warning");
   }
 
   const preview = await options.injector.preview(ctx);
   if (preview.kind === "no_session") {
     const msg =
       "Session-start injection preview unavailable (missing active session id from sessionManager).";
-    return emitOutput(pi, ctx, msg, msg, "warning");
+    return emitOutput(host, pi, ctx, msg, msg, "warning");
   }
   if (preview.kind === "error") {
     const msg = `Session-start injection preview failed (${preview.code}: ${preview.message}).`;
-    return emitOutput(pi, ctx, msg, msg, "warning");
+    return emitOutput(host, pi, ctx, msg, msg, "warning");
   }
   if (preview.kind === "degraded") {
     const msg = `Session-start injection preview unavailable: memory ledger unreachable (${preview.reason}).`;
-    return emitOutput(pi, ctx, msg, msg, "warning");
+    return emitOutput(host, pi, ctx, msg, msg, "warning");
   }
 
   const header = [
@@ -308,6 +256,7 @@ async function handleInjectPreview(
       "No active memories matched for this session/project (nothing would be injected).",
     ].join("\n");
     return emitOutput(
+      host,
       pi,
       ctx,
       content,
@@ -318,6 +267,7 @@ async function handleInjectPreview(
 
   const content = [...header, "---", preview.content].join("\n");
   return emitOutput(
+    host,
     pi,
     ctx,
     content,
@@ -330,34 +280,33 @@ export function buildCorvusCommand(
   pi: OmpCommandRegistrar,
   options: CommandRegistrationOptions,
 ): OmpCommandDefinition {
+  const host = options.host ?? new OmpHost();
   return {
     description: "Inspect Corvus memory status or toggle/preview session-start memory injection",
     getArgumentCompletions: getCorvusArgumentCompletions,
     async handler(args: string, ctx?: OmpContext): Promise<OmpCommandResult> {
-      if (ctx) {
-        options.onContext?.(ctx);
-      }
+      host.rememberContext(ctx);
 
       const tokens = (args ?? "").trim().split(/\s+/).filter(Boolean);
       const sub = tokens[0]?.toLowerCase() ?? "status";
 
       if (sub === "status" && tokens.length <= 1) {
-        return handleStatus(pi, ctx, options);
+        return handleStatus(host, pi, ctx, options);
       }
 
       if (sub === "help" && tokens.length === 1) {
         const usage = formatCorvusUsage();
-        return emitOutput(pi, ctx, usage, "corvus: usage printed", "info");
+        return emitOutput(host, pi, ctx, usage, "corvus: usage printed", "info");
       }
 
       if (sub === "inject") {
         const action = tokens[1]?.toLowerCase() ?? "status";
         if (tokens.length > 2) {
           const content = `Unknown /corvus inject arguments: ${tokens.slice(1).join(" ")}\n\n${formatCorvusUsage()}`;
-          return emitOutput(pi, ctx, content, "corvus: unknown inject arguments", "warning");
+          return emitOutput(host, pi, ctx, content, "corvus: unknown inject arguments", "warning");
         }
         if (action === "status") {
-          const session = sessionFromContext(ctx);
+          const session = readSessionRef(ctx);
           const snap = options.injector
             ? options.injector.statusSnapshot(session.harnessSessionId, ctx)
             : null;
@@ -365,16 +314,16 @@ export function buildCorvusCommand(
           const summary = snap
             ? `corvus inject: ${snap.enabled ? "on" : "off"} (source=${snap.source})`
             : "corvus inject: disabled";
-          return emitOutput(pi, ctx, content, summary, "info");
+          return emitOutput(host, pi, ctx, content, summary, "info");
         }
         if (action === "on" || action === "off") {
           if (!options.injector) {
             const msg = `Cannot toggle session-start injection (${options.disabledReason ?? "extension disabled"}).`;
-            return emitOutput(pi, ctx, msg, msg, "warning");
+            return emitOutput(host, pi, ctx, msg, msg, "warning");
           }
           const next = action === "on";
           options.injector.setEnabledOverride(next);
-          const session = sessionFromContext(ctx);
+          const session = readSessionRef(ctx);
           const snap = options.injector.statusSnapshot(session.harnessSessionId, ctx);
           const content = [
             `Session-start injection is now ${next ? "enabled" : "disabled"} for this session (in-session override; persistent config.json=${snap.configuredEnabled} was not modified).`,
@@ -382,6 +331,7 @@ export function buildCorvusCommand(
             ...formatInjectionSection(snap),
           ].join("\n");
           return emitOutput(
+            host,
             pi,
             ctx,
             content,
@@ -391,10 +341,11 @@ export function buildCorvusCommand(
           );
         }
         if (action === "preview") {
-          return handleInjectPreview(pi, ctx, options);
+          return handleInjectPreview(host, pi, ctx, options);
         }
         const content = `Unknown /corvus inject subcommand: ${tokens[1]}\n\n${formatCorvusUsage()}`;
         return emitOutput(
+          host,
           pi,
           ctx,
           content,
@@ -405,6 +356,7 @@ export function buildCorvusCommand(
 
       const content = `Unknown /corvus subcommand: ${tokens.join(" ")}\n\n${formatCorvusUsage()}`;
       return emitOutput(
+        host,
         pi,
         ctx,
         content,

@@ -9,8 +9,7 @@ import corvusExtension, {
   type ExtensionOptions,
   createRuntime,
 } from "../src/extension/index.ts";
-import type { OmpContext } from "../src/extension/mapper.ts";
-import type { OmpToolDefinition, OmpToolResult } from "../src/extension/tools.ts";
+import type { OmpContext, OmpToolDefinition, OmpToolResult } from "../src/extension/omp.ts";
 import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
 import { InMemoryBridge } from "./helpers/in-memory-bridge.ts";
 

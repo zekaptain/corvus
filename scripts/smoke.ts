@@ -25,10 +25,13 @@ import type {
   OmpCommandDefinition,
   OmpCommandMessage,
   OmpCommandResult,
-} from "../src/extension/commands.ts";
-import type { OmpExtensionAPI } from "../src/extension/index.ts";
-import type { OmpContext, OmpHookPayload, OmpSessionEntry } from "../src/extension/mapper.ts";
-import type { OmpToolDefinition, OmpToolResult } from "../src/extension/tools.ts";
+  OmpContext,
+  OmpExtensionAPI,
+  OmpHookPayload,
+  OmpSessionEntry,
+  OmpToolDefinition,
+  OmpToolResult,
+} from "../src/extension/omp.ts";
 
 interface SmokeArgs {
   mem: string;

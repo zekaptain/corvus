@@ -7,16 +7,15 @@ import { join } from "node:path";
 import {
   CORVUS_COMMAND_CUSTOM_TYPE,
   CORVUS_COMMAND_NAME,
-  type OmpCommandDefinition,
   getCorvusArgumentCompletions,
 } from "../src/extension/commands.ts";
 import {
   type CaptureRuntime,
   type ExtensionOptions,
-  type OmpExtensionAPI,
   createRuntime,
 } from "../src/extension/index.ts";
-import { type OmpContext, OmpMapper } from "../src/extension/mapper.ts";
+import { OmpMapper } from "../src/extension/mapper.ts";
+import type { OmpCommandDefinition, OmpContext, OmpExtensionAPI } from "../src/extension/omp.ts";
 import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
 import { InMemoryBridge } from "./helpers/in-memory-bridge.ts";
 

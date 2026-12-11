@@ -34,6 +34,10 @@ _Avoid_: turn window, branch generation
 The canonical settings specifying the `mem` executable, Ledger home and port, spool-only mode, tool timeout, and Session-Start Injection limits.
 _Avoid_: sink config, stored config, installer options
 
+**omp Host**:
+The structural runtime surface exposed by omp—hooks, session manager, tool/command registration, and UI feedback—shielded behind a single adapter so host quirks and defensive checks do not leak across Corvus.
+_Avoid_: pi runtime, host context, UI helper
+
 ### Installation
 
 **Managed Extension Directory**:

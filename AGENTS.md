@@ -10,8 +10,7 @@
 - **Zero external runtime npm dependencies.** `package.json` must have no runtime
   `dependencies` (devDependencies for TypeScript, Biome, and types are fine).
 - **Zero runtime imports of `@oh-my-pi/*`.** omp's embedded Bun runtime does not expose
-  `@oh-my-pi/*` packages to loaded extensions; keep all omp types structural in `src/extension/mapper.ts`
-  and `src/extension/index.ts`.
+  `@oh-my-pi/*` packages to loaded extensions; keep all omp types structural in `src/extension/omp.ts`.
 - **Non-blocking capture.** Every omp hook handler must return synchronously (`undefined`)
   without waiting for `mem` or the ledger. Keep the `mem records` child process `unref()`'d,
   track in-flight pipe bytes via `stdin.write` callbacks (Bun leaves `writableLength` at 0),
@@ -27,7 +26,7 @@
 
 - `src/constants.ts`: Single source of truth for `CORVUS_VERSION`, `OWNER_MARKER`, and
   `MANAGED_EXTENSION_DIR_NAME`.
-- `src/extension/`: Runtime extension files (`index.ts`, `mapper.ts`, `sink.ts`, `config.ts`,
+- `src/extension/`: Runtime extension files (`index.ts`, `omp.ts`, `mapper.ts`, `sink.ts`, `config.ts`,
   `bridge.ts`, `tools.ts`, `session-start.ts`, `commands.ts`) copied into omp's extensions
   directory by the installer. Must remain self-contained with only relative imports between
   those files and Node/Bun built-ins.

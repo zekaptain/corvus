@@ -13,6 +13,9 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import type { CaptureRecord } from "./mapper.ts";
+import type { FailureReporter } from "./omp.ts";
+
+export type { FailureReporter };
 
 export interface SinkConfig {
   mem: string;
@@ -26,8 +29,6 @@ export interface SinkConfig {
   /** Grace window before closing stdin once all sessions have shut down. */
   closeDelayMs?: number;
 }
-
-export type FailureReporter = (message: string) => void;
 
 export interface SinkStatusSnapshot {
   alive: boolean;

@@ -10,7 +10,7 @@ import {
   type ExtensionOptions,
   createRuntime,
 } from "../src/extension/index.ts";
-import type { OmpContext, OmpHookPayload, OmpSessionEntry } from "../src/extension/mapper.ts";
+import type { OmpContext, OmpHookPayload, OmpSessionEntry } from "../src/extension/omp.ts";
 import { CORVUS_MEMORY_CUSTOM_TYPE, SessionStartInjector } from "../src/extension/session-start.ts";
 import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
 import { InMemoryBridge } from "./helpers/in-memory-bridge.ts";
