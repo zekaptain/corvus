@@ -10,7 +10,7 @@
  * - Enforces tight timeout and fails open, reporting bridge failures at most once.
  */
 
-import type { BridgeClient } from "./bridge.ts";
+import type { BridgePort } from "./bridge.ts";
 import { type SessionStartConfig, parseSessionStartEnvOverride } from "./config.ts";
 import type { OmpContext, OmpSessionEntry } from "./mapper.ts";
 import type { FailureReporter } from "./sink.ts";
@@ -178,7 +178,7 @@ export interface SessionStartStatusSnapshot {
 }
 
 export class SessionStartInjector {
-  private readonly bridge: BridgeClient;
+  private readonly bridge: BridgePort;
   private readonly config: SessionStartConfig;
   private readonly report: FailureReporter;
   private readonly attemptedEpochs = new Set<string>();
@@ -186,7 +186,7 @@ export class SessionStartInjector {
   private enabledOverride: boolean | null = null;
   private reported = false;
 
-  constructor(bridge: BridgeClient, config: SessionStartConfig, report: FailureReporter) {
+  constructor(bridge: BridgePort, config: SessionStartConfig, report: FailureReporter) {
     this.bridge = bridge;
     this.config = config;
     this.report = report;

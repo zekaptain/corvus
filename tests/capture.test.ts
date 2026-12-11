@@ -12,12 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import {
-  HOOK_EVENTS,
-  type OmpExtensionAPI,
-  createRuntime,
-  loadExtensionConfig,
-} from "../src/extension/index.ts";
+import { HOOK_EVENTS, createRuntime, loadExtensionConfig } from "../src/extension/index.ts";
 import {
   AGENT_ID,
   CORVUS_NATIVE_TOOLS,
@@ -32,13 +27,9 @@ import {
   renderToolCall,
 } from "../src/extension/mapper.ts";
 import { RecordSink, buildMemArgs } from "../src/extension/sink.ts";
+import { FakeSessionManager as BaseFakeSessionManager, FakePi } from "./helpers/fake-omp.ts";
 
-class FakeSessionManager {
-  sessionId: string;
-  sessionFile: string;
-  entries: OmpSessionEntry[];
-  headerTs?: string;
-
+class FakeSessionManager extends BaseFakeSessionManager {
   constructor(
     sessionId: string,
     sessionFile: string,
@@ -47,38 +38,7 @@ class FakeSessionManager {
       { type: "thinking_level_change", id: "22222222", timestamp: "2026-11-25T03:00:00.001Z" },
     ],
   ) {
-    this.sessionId = sessionId;
-    this.sessionFile = sessionFile;
-    this.entries = [...entries];
-  }
-
-  push(entry: OmpSessionEntry): void {
-    this.entries.push(entry);
-  }
-
-  getSessionId(): string {
-    return this.sessionId;
-  }
-
-  getSessionFile(): string {
-    return this.sessionFile;
-  }
-
-  getEntries(): OmpSessionEntry[] {
-    return this.entries;
-  }
-
-  getLeafId(): string | null {
-    return this.entries.length > 0 ? (this.entries[this.entries.length - 1].id ?? null) : null;
-  }
-
-  getHeader() {
-    return {
-      id: this.sessionId,
-      timestamp: this.headerTs ?? "2026-11-25T03:00:00.000Z",
-      cwd: "/tmp/demo-project",
-      version: 3,
-    };
+    super(sessionId, { sessionFile, entries });
   }
 }
 
@@ -92,25 +52,6 @@ function makeCtx(sm: FakeSessionManager, overrides: Partial<OmpContext> = {}): O
     sessionManager: sm,
     ...overrides,
   };
-}
-
-class FakePi implements OmpExtensionAPI {
-  readonly handlers = new Map<
-    string,
-    Array<(payload: OmpHookPayload, ctx: OmpContext) => unknown>
-  >();
-  readonly pi = { VERSION: "19.1.1" };
-
-  on(event: string, handler: (payload: OmpHookPayload, ctx: OmpContext) => unknown): void {
-    const list = this.handlers.get(event) ?? [];
-    list.push(handler);
-    this.handlers.set(event, list);
-  }
-
-  emit(event: string, payload: OmpHookPayload, ctx: OmpContext): unknown[] {
-    const list = this.handlers.get(event) ?? [];
-    return list.map((fn) => fn(payload, ctx));
-  }
 }
 
 function fixedClock(startMs = Date.parse("2026-11-25T03:00:00.000Z")): () => string {

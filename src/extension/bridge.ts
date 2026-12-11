@@ -24,9 +24,7 @@ export interface BridgeConfig {
   home?: string;
   port?: number;
   agentId?: string;
-  agent?: string;
   toolTimeoutMs?: number;
-  defaultTimeoutMs?: number;
 }
 
 export interface BridgeSessionRef {
@@ -34,8 +32,6 @@ export interface BridgeSessionRef {
   cwd?: string;
   project?: string;
 }
-
-export type BridgeSessionContext = BridgeSessionRef;
 
 export interface BridgeCallOptions {
   timeoutMs?: number;
@@ -47,8 +43,6 @@ export interface BridgeErrorPayload {
   message: string;
 }
 
-export type BridgeError = BridgeErrorPayload;
-
 export type BridgeCallResult<T = Record<string, unknown>> =
   | { ok: true; result: T }
   | { ok: false; error: BridgeErrorPayload; transportFailure?: boolean };
@@ -57,12 +51,23 @@ export interface BridgeStatusSnapshot {
   running: boolean;
   pid: number | null;
   pendingRequests: number;
-  pendingCount: number;
   totalCalls: number;
   failedCalls: number;
   closed: boolean;
   lastError: string | null;
   healthy: boolean;
+}
+
+export interface BridgePort {
+  call<T = Record<string, unknown>>(
+    op: BridgeOp | (string & {}),
+    session: BridgeSessionRef,
+    args?: Record<string, unknown>,
+    options?: BridgeCallOptions,
+  ): Promise<BridgeCallResult<T>>;
+  statusSnapshot(): BridgeStatusSnapshot;
+  disconnectIdle(): void;
+  close(): void;
 }
 
 interface PendingRequest {
@@ -81,12 +86,12 @@ export function buildBridgeArgs(config: BridgeConfig): string[] {
   if (config.port !== undefined) {
     args.push("--port", String(config.port));
   }
-  const agent = config.agentId || config.agent || DEFAULT_BRIDGE_AGENT_ID;
+  const agent = config.agentId || DEFAULT_BRIDGE_AGENT_ID;
   args.push("bridge", "--agent", agent);
   return args;
 }
 
-export class BridgeClient {
+export class BridgeClient implements BridgePort {
   private readonly config: BridgeConfig;
   private readonly report: FailureReporter;
   private readonly defaultTimeoutMs: number;
@@ -108,7 +113,7 @@ export class BridgeClient {
   constructor(config: BridgeConfig, report: FailureReporter) {
     this.config = config;
     this.report = report;
-    const configuredTimeout = config.toolTimeoutMs ?? config.defaultTimeoutMs;
+    const configuredTimeout = config.toolTimeoutMs;
     this.defaultTimeoutMs =
       typeof configuredTimeout === "number" &&
       Number.isFinite(configuredTimeout) &&
@@ -126,7 +131,6 @@ export class BridgeClient {
       running: this.child !== null,
       pid: this.child?.pid ?? null,
       pendingRequests: this.pending.size,
-      pendingCount: this.pending.size,
       totalCalls: this.totalCalls,
       failedCalls: this.failedCalls,
       closed: this.closed,

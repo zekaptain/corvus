@@ -5,7 +5,7 @@
  * and recorded recall SQL live in `agent-memory` behind `mem bridge`.
  */
 
-import type { BridgeCallResult, BridgeClient, BridgeOp } from "./bridge.ts";
+import type { BridgeCallResult, BridgeOp, BridgePort } from "./bridge.ts";
 import { AGENT_ID, type OmpContext, projectOf } from "./mapper.ts";
 
 export const MEMORY_TOOL_NAMES = ["recall", "remember", "cite", "review", "status"] as const;
@@ -122,7 +122,7 @@ async function callBridgeOrDegrade(
   args: Record<string, unknown>,
   signal: AbortSignal | undefined,
   ctx: OmpContext | undefined,
-  bridge: BridgeClient | null,
+  bridge: BridgePort | null,
   options: ToolRegistrationOptions,
   onTransportDegraded: (
     reason: string,
@@ -187,7 +187,7 @@ async function callBridgeOrDegrade(
 }
 
 export function buildToolDefinitions(
-  bridge: BridgeClient | null,
+  bridge: BridgePort | null,
   options: ToolRegistrationOptions = {},
 ): OmpToolDefinition[] {
   const recallTool: OmpToolDefinition = {
@@ -502,7 +502,7 @@ export function buildToolDefinitions(
 
 export function registerMemoryTools(
   pi: OmpToolRegistrar,
-  bridge: BridgeClient | null,
+  bridge: BridgePort | null,
   options: ToolRegistrationOptions = {},
 ): void {
   if (typeof pi.registerTool !== "function") {
