@@ -12,8 +12,13 @@
 
 import type { BridgePort } from "./bridge.ts";
 import { type SessionStartConfig, parseSessionStartEnvOverride } from "./config.ts";
-import { type OmpContext, type OmpSessionEntry, projectOf } from "./mapper.ts";
-import type { FailureReporter } from "./sink.ts";
+import {
+  type FailureReporter,
+  type OmpContext,
+  readBranchEntries,
+  readSessionId,
+  readSessionRef,
+} from "./omp.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
 
@@ -139,42 +144,6 @@ function composeInjectedContent(
   return withoutFooter || null;
 }
 
-function getActiveBranchEntries(ctx: OmpContext | undefined): OmpSessionEntry[] {
-  const sm = ctx?.sessionManager;
-  if (!sm) {
-    return [];
-  }
-  try {
-    if (typeof sm.getBranch === "function") {
-      const branch = sm.getBranch();
-      if (Array.isArray(branch)) {
-        return branch;
-      }
-    }
-    if (typeof sm.getEntries === "function") {
-      const entries = sm.getEntries();
-      if (Array.isArray(entries)) {
-        return entries;
-      }
-    }
-  } catch {
-    // Ignore broken sessionManager in defensive host environments.
-  }
-  return [];
-}
-
-function getSessionId(ctx: OmpContext | undefined): string | undefined {
-  try {
-    const id = ctx?.sessionManager?.getSessionId?.();
-    if (typeof id === "string" && id.trim()) {
-      return id.trim();
-    }
-  } catch {
-    // Ignore broken sessionManager in defensive host environments.
-  }
-  return undefined;
-}
-
 export interface SessionStartStatusSnapshot {
   enabled: boolean;
   source: "override" | "env" | "config";
@@ -225,7 +194,7 @@ export class SessionStartInjector {
     compactionEpoch: string;
     alreadyInjectedOnBranch: boolean;
   } {
-    const entries = getActiveBranchEntries(ctx);
+    const entries = readBranchEntries(ctx);
     let lastCompactionIdx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       if (entries[i]?.type === "compaction") {
@@ -247,14 +216,14 @@ export class SessionStartInjector {
   }
 
   private fetchSessionContext(sessionId: string, ctx: OmpContext | undefined) {
-    const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : undefined;
+    const { cwd, project } = readSessionRef(ctx);
     const bridgeMaxChars = computeBridgeMaxChars(this.config.maxChars);
     return this.bridge.call<SessionContextResult>(
       "session_context",
       {
         harnessSessionId: sessionId,
         cwd,
-        project: projectOf(cwd),
+        project,
       },
       {
         max_chars: bridgeMaxChars,
@@ -294,7 +263,7 @@ export class SessionStartInjector {
   }
 
   async preview(ctx: OmpContext | undefined): Promise<SessionStartPreviewResult> {
-    const sessionId = getSessionId(ctx);
+    const sessionId = readSessionId(ctx);
     const status = this.statusSnapshot(sessionId, ctx);
     if (!sessionId) {
       return { kind: "no_session", status };
@@ -364,7 +333,7 @@ export class SessionStartInjector {
       return undefined;
     }
 
-    const sessionId = getSessionId(ctx);
+    const sessionId = readSessionId(ctx);
     if (!sessionId) {
       return undefined;
     }

@@ -1,12 +1,13 @@
-import type { OmpCommandDefinition, OmpCommandMessage } from "../../src/extension/commands.ts";
-import type { OmpExtensionAPI } from "../../src/extension/index.ts";
 import type {
+  OmpCommandDefinition,
+  OmpCommandMessage,
   OmpContext,
+  OmpExtensionAPI,
   OmpHookPayload,
   OmpSessionEntry,
   OmpSessionHeader,
-} from "../../src/extension/mapper.ts";
-import type { OmpToolDefinition } from "../../src/extension/tools.ts";
+  OmpToolDefinition,
+} from "../../src/extension/omp.ts";
 
 export interface FakeSessionManagerOptions {
   sessionFile?: string;

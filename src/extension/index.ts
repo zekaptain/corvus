@@ -10,11 +10,7 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeClient, type BridgePort } from "./bridge.ts";
-import {
-  type OmpCommandDefinition,
-  type OmpCommandMessage,
-  registerCorvusCommands,
-} from "./commands.ts";
+import { registerCorvusCommands } from "./commands.ts";
 import {
   DEFAULT_TOOL_TIMEOUT_MS,
   type ExtensionConfig,
@@ -22,22 +18,12 @@ import {
   toSessionStartConfig,
 } from "./config.ts";
 import { OmpMapper } from "./mapper.ts";
-import type { OmpContext, OmpHookPayload } from "./mapper.ts";
+import { type FailureReporter, type OmpExtensionAPI, OmpHost } from "./omp.ts";
 import { SessionStartInjector } from "./session-start.ts";
-import { type FailureReporter, RecordSink } from "./sink.ts";
-import { type OmpToolDefinition, registerMemoryTools } from "./tools.ts";
+import { RecordSink } from "./sink.ts";
+import { registerMemoryTools } from "./tools.ts";
 
-export { type ExtensionConfig, loadExtensionConfig };
-
-export interface OmpExtensionAPI {
-  on: (event: string, handler: (payload: OmpHookPayload, ctx: OmpContext) => unknown) => void;
-  registerTool?: (definition: OmpToolDefinition) => void;
-  registerCommand?: (name: string, definition: OmpCommandDefinition) => void;
-  sendMessage?: (message: OmpCommandMessage) => void;
-  pi?: {
-    VERSION?: string;
-  };
-}
+export { type ExtensionConfig, type OmpExtensionAPI, loadExtensionConfig };
 
 export const HOOK_EVENTS = [
   "session_start",
@@ -81,36 +67,7 @@ export function createRuntime(
   options: ExtensionOptions = {},
   harnessVersion?: string,
 ): CaptureRuntime {
-  let lastCtx: OmpContext | undefined;
-
-  const emitWarning: FailureReporter = (message) => {
-    if (options.report) {
-      options.report(message);
-      return;
-    }
-    try {
-      if (lastCtx?.hasUI && typeof lastCtx.ui?.notify === "function") {
-        lastCtx.ui.notify(message, "warning");
-        return;
-      }
-    } catch {
-      // Fall back to stderr if UI notification throws.
-    }
-    try {
-      process.stderr.write(`${message}\n`);
-    } catch {
-      // Ignore closed stderr.
-    }
-  };
-
-  let sinkReported = false;
-  const reportSink: FailureReporter = (message) => {
-    if (sinkReported) {
-      return;
-    }
-    sinkReported = true;
-    emitWarning(message);
-  };
+  const host = new OmpHost(options.report);
 
   let resolvedConfig: ExtensionConfig | undefined;
   let configError: string | undefined;
@@ -128,7 +85,7 @@ export function createRuntime(
   const toolTimeoutMs = resolvedConfig?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 
   if (resolvedConfig) {
-    sink = new RecordSink(resolvedConfig, reportSink);
+    sink = new RecordSink(resolvedConfig, host.emitWarning);
     const sessionStartCfg = toSessionStartConfig(resolvedConfig);
     bridge =
       options.bridge ??
@@ -139,11 +96,11 @@ export function createRuntime(
           port: resolvedConfig.port,
           toolTimeoutMs,
         },
-        emitWarning,
+        host.emitWarning,
       );
-    injector = new SessionStartInjector(bridge, sessionStartCfg, emitWarning);
+    injector = new SessionStartInjector(bridge, sessionStartCfg, host.emitWarning);
   } else if (configError) {
-    reportSink(`corvus: capture disabled; ${configError}`);
+    host.warnOnce("config", `corvus: capture disabled; ${configError}`);
   }
 
   const mapper = new OmpMapper({
@@ -178,9 +135,7 @@ export function createRuntime(
       registerMemoryTools(pi, bridge, {
         toolTimeoutMs,
         disabledReason: configError,
-        onContext: (ctx) => {
-          lastCtx = ctx;
-        },
+        host,
       });
 
       registerCorvusCommands(pi, {
@@ -188,13 +143,11 @@ export function createRuntime(
         bridge,
         injector,
         disabledReason: configError,
-        onContext: (ctx) => {
-          lastCtx = ctx;
-        },
+        host,
       });
 
       pi.on("before_agent_start", async (_payload, ctx) => {
-        lastCtx = ctx;
+        host.rememberContext(ctx);
         if (!injector) {
           return undefined;
         }
@@ -203,7 +156,7 @@ export function createRuntime(
 
       for (const eventName of HOOK_EVENTS) {
         pi.on(eventName, (payload, ctx) => {
-          lastCtx = ctx;
+          host.rememberContext(ctx);
           try {
             const records = mapper.handle(eventName, payload, ctx, instanceId);
             if (sink) {
@@ -212,7 +165,8 @@ export function createRuntime(
               }
             }
           } catch (err) {
-            reportSink(
+            host.warnOnce(
+              "hook",
               `corvus: error handling ${eventName} (${err instanceof Error ? err.message : err})`,
             );
           }

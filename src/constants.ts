@@ -12,6 +12,7 @@ export const LEGACY_EXTENSION_DIR_NAME = "agent-memory";
 export const DEFAULT_EXTENSIONS_DIR = "~/.omp/agent/extensions";
 export const EXTENSION_SOURCE_FILES = [
   "index.ts",
+  "omp.ts",
   "mapper.ts",
   "sink.ts",
   "config.ts",
