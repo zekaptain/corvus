@@ -64,7 +64,7 @@ export class InstallerError extends Error {
   }
 }
 
-export interface InstallOptions {
+export interface ExtensionTargetOptions {
   dir?: string;
   mem?: string;
   home?: string;
@@ -78,29 +78,11 @@ export interface InstallOptions {
   sourceDir?: string;
 }
 
-export interface StatusOptions {
-  dir?: string;
-  mem?: string;
-  home?: string;
-  port?: number;
-  spoolOnly?: boolean;
-  sessionStartInjection?: boolean;
-  sessionStartMaxChars?: number;
-  sessionStartMaxItems?: number;
-  sessionStartTimeoutMs?: number;
-  json?: boolean;
-  sourceDir?: string;
-}
+export type InstallOptions = ExtensionTargetOptions;
+export type StatusOptions = ExtensionTargetOptions;
 
 export interface UninstallOptions {
   dir?: string;
-}
-
-export interface InstallResult {
-  target: string;
-  action: "installed" | "updated" | "unchanged";
-  siblingConflict: string | null;
-  warnings: string[];
 }
 
 export interface SessionStartStatus {
@@ -108,6 +90,16 @@ export interface SessionStartStatus {
   maxChars: number;
   maxItems: number;
   timeoutMs: number;
+}
+
+export interface InstallResult {
+  target: string;
+  action: "installed" | "updated" | "unchanged";
+  command: string;
+  sessionStart: SessionStartStatus;
+  otherExtensionsCount: number;
+  siblingConflict: string | null;
+  warnings: string[];
 }
 
 export interface StatusResult {
@@ -121,11 +113,14 @@ export interface StatusResult {
   sessionStart: SessionStartStatus | null;
   siblingConflict: string | null;
   warnings: string[];
+  otherExtensionsCount: number;
+  invalidReason: string | null;
 }
 
-export interface CliIO {
-  stdout: (line: string) => void;
-  stderr: (line: string) => void;
+export interface UninstallResult {
+  target: string;
+  removed: boolean;
+  otherExtensionsCount: number;
 }
 
 interface Manifest {
@@ -253,10 +248,6 @@ function resolvePositiveIntOption(
     throw new InstallerError(`invalid ${flag} ${given}; expected positive integer`);
   }
   return given;
-}
-
-function formatSessionStartSummary(status: SessionStartStatus): string {
-  return `sessionStartInjection: ${status.enabled ? "enabled" : "disabled"} (maxChars=${status.maxChars}, maxItems=${status.maxItems}, timeoutMs=${status.timeoutMs})`;
 }
 
 function buildDesiredFiles(
@@ -486,6 +477,49 @@ function writeAtomic(filePath: string, data: Buffer, mode: number): void {
   }
 }
 
+function assertCleanManagedDir(
+  target: string,
+  inspected: Extract<InspectionResult, { state: "managed" }>,
+  verb: "overwrite" | "remove",
+): void {
+  if (inspected.missing.length === 0 && inspected.modified.length === 0) {
+    return;
+  }
+  const problems: string[] = [];
+  if (inspected.modified.length > 0) {
+    problems.push(`user-modified file(s): ${inspected.modified.join(", ")}`);
+  }
+  if (inspected.missing.length > 0) {
+    problems.push(`missing file(s): ${inspected.missing.join(", ")}`);
+  }
+  throw new InstallerError(
+    `${target} has ${problems.join(" and ")}; refusing to ${verb}. Nothing was changed`,
+  );
+}
+
+function uninstalledStatusResult(
+  target: string,
+  siblingConflict: string | null,
+  warnings: string[],
+  otherExtensionsCount: number,
+  invalidReason: string | null,
+): StatusResult {
+  return {
+    ok: false,
+    installed: false,
+    target,
+    version: null,
+    files: {},
+    command: null,
+    sessionStartInjection: null,
+    sessionStart: null,
+    siblingConflict,
+    warnings,
+    otherExtensionsCount,
+    invalidReason,
+  };
+}
+
 function countOtherExtensions(extensionsDir: string): number {
   try {
     if (!statSync(extensionsDir).isDirectory()) {
@@ -495,14 +529,6 @@ function countOtherExtensions(extensionsDir: string): number {
   } catch {
     return 0;
   }
-}
-
-function formatOthersLine(extensionsDir: string): string | null {
-  const count = countOtherExtensions(extensionsDir);
-  if (count === 0) return null;
-  const noun = count === 1 ? "other extension" : "other extensions";
-  const verb = count === 1 ? "was" : "were";
-  return `${count} ${noun} ${verb} left alone`;
 }
 
 function shellQuote(arg: string): string {
@@ -544,7 +570,7 @@ function formatMemCommand(mem: string, home?: string, port?: number, spoolOnly?:
   return parts.map(shellQuote).join(" ");
 }
 
-export function installExtension(options: InstallOptions, io: CliIO = defaultIO()): InstallResult {
+export function installExtension(options: InstallOptions): InstallResult {
   const extensionsDir = resolveExtensionsDir(options.dir);
   const memPath = resolveMemForInstall(options.mem);
   const homePath = resolveHome(options.home);
@@ -607,7 +633,8 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
     sessionStartMaxItems,
     sessionStartTimeoutMs,
   });
-  const sessionStartStatus: SessionStartStatus = {
+  const command = formatMemCommand(memPath, homePath, port, spoolOnly);
+  const sessionStart: SessionStartStatus = {
     enabled: sessionStartInjection,
     maxChars: sessionStartMaxChars,
     maxItems: sessionStartMaxItems,
@@ -623,18 +650,7 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
   const warnings = sibling ? [sibling.warning] : [];
 
   if (inspected.state === "managed") {
-    if (inspected.missing.length > 0 || inspected.modified.length > 0) {
-      const problems: string[] = [];
-      if (inspected.modified.length > 0) {
-        problems.push(`user-modified file(s): ${inspected.modified.join(", ")}`);
-      }
-      if (inspected.missing.length > 0) {
-        problems.push(`missing file(s): ${inspected.missing.join(", ")}`);
-      }
-      throw new InstallerError(
-        `${target} has ${problems.join(" and ")}; refusing to overwrite. Nothing was changed`,
-      );
-    }
+    assertCleanManagedDir(target, inspected, "overwrite");
 
     const payloadSet = new Set<string>(PAYLOAD_FILES);
     const retiredFiles = Object.keys(inspected.manifest.files).filter(
@@ -650,17 +666,12 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
         return Boolean(onDisk?.equals(desired[name].data));
       });
     if (unchanged) {
-      io.stdout(`already installed in ${target}; nothing to change`);
-      io.stdout(`runs: ${formatMemCommand(memPath, homePath, port, spoolOnly)}`);
-      io.stdout(formatSessionStartSummary(sessionStartStatus));
-      const others = formatOthersLine(extensionsDir);
-      if (others) io.stdout(others);
-      for (const warning of warnings) {
-        io.stderr(`corvus: warning: ${warning}`);
-      }
       return {
         target,
         action: "unchanged",
+        command,
+        sessionStart,
+        otherExtensionsCount: countOtherExtensions(extensionsDir),
         siblingConflict: sibling?.path ?? null,
         warnings,
       };
@@ -730,26 +741,21 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
       throw err;
     }
 
-    io.stdout(`updated ${OWNER_MARKER} extension in ${target}`);
-    io.stdout(`runs: ${formatMemCommand(memPath, homePath, port, spoolOnly)}`);
-    io.stdout(formatSessionStartSummary(sessionStartStatus));
-    const others = formatOthersLine(extensionsDir);
-    if (others) io.stdout(others);
-    for (const warning of warnings) {
-      io.stderr(`corvus: warning: ${warning}`);
-    }
-    io.stdout("Start a new omp session to pick up the change.");
     return {
       target,
       action: "updated",
+      command,
+      sessionStart,
+      otherExtensionsCount: countOtherExtensions(extensionsDir),
       siblingConflict: sibling?.path ?? null,
       warnings,
     };
   }
 
   // Fresh install: stage in a sibling temp directory and atomically rename into place.
-  const staging = mkdtempSync(join(extensionsDir, `.${MANAGED_EXTENSION_DIR_NAME}.`));
+  let staging: string | null = null;
   try {
+    staging = mkdtempSync(join(extensionsDir, `.${MANAGED_EXTENSION_DIR_NAME}.`));
     for (const name of MANAGED_FILES) {
       const dest = join(staging, name);
       writeFileSync(dest, desired[name].data);
@@ -757,83 +763,52 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
     }
     renameSync(staging, target);
   } catch (err) {
-    rmSync(staging, { recursive: true, force: true });
+    if (staging) {
+      rmSync(staging, { recursive: true, force: true });
+    }
     throw new InstallerError(
       `${target} cannot be written (${err instanceof Error ? err.message : err}); nothing was changed`,
     );
   }
 
-  io.stdout(`installed ${OWNER_MARKER} extension in ${target}`);
-  io.stdout(`runs: ${formatMemCommand(memPath, homePath, port, spoolOnly)}`);
-  io.stdout(formatSessionStartSummary(sessionStartStatus));
-  const others = formatOthersLine(extensionsDir);
-  if (others) io.stdout(others);
-  for (const warning of warnings) {
-    io.stderr(`corvus: warning: ${warning}`);
-  }
-  io.stdout("Start a new omp session to pick up the change.");
   return {
     target,
     action: "installed",
+    command,
+    sessionStart,
+    otherExtensionsCount: countOtherExtensions(extensionsDir),
     siblingConflict: sibling?.path ?? null,
     warnings,
   };
 }
 
-export function statusExtension(options: StatusOptions, io: CliIO = defaultIO()): StatusResult {
+export function statusExtension(options: StatusOptions): StatusResult {
   const extensionsDir = resolveExtensionsDir(options.dir);
   const target = join(extensionsDir, MANAGED_EXTENSION_DIR_NAME);
   const sourceDir = options.sourceDir ?? defaultSourceDir();
   const inspected = inspectTarget(target);
   const sibling = detectSiblingConflict(extensionsDir);
   const warnings = sibling ? [sibling.warning] : [];
+  const otherExtensionsCount = countOtherExtensions(extensionsDir);
 
   if (inspected.state === "absent") {
-    const result: StatusResult = {
-      ok: false,
-      installed: false,
+    return uninstalledStatusResult(
       target,
-      version: null,
-      files: {},
-      command: null,
-      sessionStartInjection: null,
-      sessionStart: null,
-      siblingConflict: sibling?.path ?? null,
+      sibling?.path ?? null,
       warnings,
-    };
-    if (options.json) {
-      io.stdout(JSON.stringify(result, null, 2));
-    } else {
-      io.stdout(`${target} (not installed)`);
-      for (const warning of warnings) {
-        io.stdout(`warning: ${warning}`);
-      }
-    }
-    return result;
+      otherExtensionsCount,
+      null,
+    );
   }
 
   if (inspected.state === "invalid") {
-    const result: StatusResult = {
-      ok: false,
-      installed: false,
+    return uninstalledStatusResult(
       target,
-      version: null,
-      files: {},
-      command: null,
-      sessionStartInjection: null,
-      sessionStart: null,
-      siblingConflict: sibling?.path ?? null,
+      sibling?.path ?? null,
       warnings,
-    };
-    if (options.json) {
-      io.stdout(JSON.stringify(result, null, 2));
-    } else {
-      io.stdout(`${target} (${inspected.reason})`);
-      for (const warning of warnings) {
-        io.stdout(`warning: ${warning}`);
-      }
-    }
-    return result;
+      otherExtensionsCount,
+      inspected.reason,
+    );
   }
 
   const installedCfg = readInstalledConfig(join(target, CONFIG_FILE_NAME));
@@ -932,7 +907,7 @@ export function statusExtension(options: StatusOptions, io: CliIO = defaultIO())
     inspected.manifest.version === CORVUS_VERSION &&
     Object.values(fileStates).every((state) => state === "installed");
 
-  const result: StatusResult = {
+  return {
     ok,
     installed: true,
     target,
@@ -943,30 +918,9 @@ export function statusExtension(options: StatusOptions, io: CliIO = defaultIO())
     sessionStart: sessionStartStatus,
     siblingConflict: sibling?.path ?? null,
     warnings,
+    otherExtensionsCount,
+    invalidReason: null,
   };
-
-  if (options.json) {
-    io.stdout(JSON.stringify(result, null, 2));
-    return result;
-  }
-
-  io.stdout(`${target} (${OWNER_MARKER} v${inspected.manifest.version})`);
-  const width = Math.max(...Object.keys(fileStates).map((k) => k.length));
-  for (const [name, state] of Object.entries(fileStates)) {
-    io.stdout(`  ${name.padEnd(width)}  ${state}`);
-  }
-
-  if (command) {
-    io.stdout(`runs: ${command}`);
-  }
-  io.stdout(formatSessionStartSummary(sessionStartStatus));
-  const others = formatOthersLine(extensionsDir);
-  if (others) io.stdout(others);
-  for (const warning of warnings) {
-    io.stdout(`warning: ${warning}`);
-  }
-
-  return result;
 }
 
 function resolveMemForStatus(given: string): string {
@@ -976,37 +930,24 @@ function resolveMemForStatus(given: string): string {
   return findExecutableOnPath(given) ?? given;
 }
 
-export function uninstallExtension(
-  options: UninstallOptions,
-  io: CliIO = defaultIO(),
-): { target: string; removed: boolean } {
+export function uninstallExtension(options: UninstallOptions): UninstallResult {
   const extensionsDir = resolveExtensionsDir(options.dir);
   const target = join(extensionsDir, MANAGED_EXTENSION_DIR_NAME);
   const inspected = inspectTarget(target);
 
   if (inspected.state === "absent") {
-    io.stdout(`${target} is not installed; nothing to change`);
-    const others = formatOthersLine(extensionsDir);
-    if (others) io.stdout(others);
-    return { target, removed: false };
+    return {
+      target,
+      removed: false,
+      otherExtensionsCount: countOtherExtensions(extensionsDir),
+    };
   }
 
   if (inspected.state === "invalid") {
     throw new InstallerError(`${inspected.reason}; nothing was changed`);
   }
 
-  if (inspected.missing.length > 0 || inspected.modified.length > 0) {
-    const problems: string[] = [];
-    if (inspected.modified.length > 0) {
-      problems.push(`user-modified file(s): ${inspected.modified.join(", ")}`);
-    }
-    if (inspected.missing.length > 0) {
-      problems.push(`missing file(s): ${inspected.missing.join(", ")}`);
-    }
-    throw new InstallerError(
-      `${target} has ${problems.join(" and ")}; refusing to remove. Nothing was changed`,
-    );
-  }
+  assertCleanManagedDir(target, inspected, "remove");
 
   try {
     for (const name of [...Object.keys(inspected.manifest.files), MANIFEST_FILE_NAME]) {
@@ -1026,16 +967,9 @@ export function uninstallExtension(
     );
   }
 
-  io.stdout(`removed ${OWNER_MARKER} extension from ${target}`);
-  const others = formatOthersLine(extensionsDir);
-  if (others) io.stdout(others);
-  io.stdout("Start a new omp session to pick up the change.");
-  return { target, removed: true };
-}
-
-function defaultIO(): CliIO {
   return {
-    stdout: (line) => process.stdout.write(`${line}\n`),
-    stderr: (line) => process.stderr.write(`${line}\n`),
+    target,
+    removed: true,
+    otherExtensionsCount: countOtherExtensions(extensionsDir),
   };
 }

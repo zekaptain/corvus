@@ -16,7 +16,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { runCli } from "../src/cli/index.ts";
-import { installExtension, sha256Hex, statusExtension } from "../src/cli/installer.ts";
+import {
+  installExtension,
+  sha256Hex,
+  statusExtension,
+  uninstallExtension,
+} from "../src/cli/installer.ts";
 import {
   CONFIG_FILE_NAME,
   CORVUS_VERSION,
@@ -45,8 +50,6 @@ interface TestManifest {
   version: string;
   files: Record<string, string>;
 }
-
-const SILENT_IO = { stdout: () => undefined, stderr: () => undefined };
 
 function readManifest(target: string): TestManifest {
   return JSON.parse(readFileSync(join(target, MANIFEST_FILE_NAME), "utf8")) as TestManifest;
@@ -288,22 +291,13 @@ describe("corvus installer CLI", () => {
     writeFileSync(siblingEntry, siblingContent);
 
     // installExtension returns siblingConflict + warnings and leaves agent-memory/ untouched
-    const installOut: string[] = [];
-    const installErr: string[] = [];
-    const installRes = installExtension(
-      { dir: extDir, mem: memBin, home: homeDir },
-      {
-        stdout: (line) => installOut.push(line),
-        stderr: (line) => installErr.push(line),
-      },
-    );
+    const installRes = installExtension({ dir: extDir, mem: memBin, home: homeDir });
     assert.equal(installRes.action, "installed");
     assert.equal(installRes.siblingConflict, siblingDir);
+    assert.equal(installRes.otherExtensionsCount, 1);
     assert.equal(installRes.warnings.length, 1);
     assert.match(installRes.warnings[0] ?? "", /agent-memory/);
     assert.match(installRes.warnings[0] ?? "", /mem extension uninstall/);
-    assert.match(installErr.join("\n"), /warning:.*agent-memory/);
-    assert.match(installErr.join("\n"), /mem extension uninstall/);
     assert.equal(readFileSync(siblingEntry, "utf8"), siblingContent);
 
     // Re-running install via CLI also succeeds, warns on stderr, and keeps agent-memory/ untouched
@@ -314,10 +308,7 @@ describe("corvus installer CLI", () => {
     assert.equal(readFileSync(siblingEntry, "utf8"), siblingContent);
 
     // statusExtension and CLI status (text and --json) report the sibling conflict warning
-    const stResult = statusExtension(
-      { dir: extDir },
-      { stdout: () => undefined, stderr: () => undefined },
-    );
+    const stResult = statusExtension({ dir: extDir });
     assert.equal(stResult.ok, true);
     assert.equal(stResult.siblingConflict, siblingDir);
     assert.equal(stResult.warnings.length, 1);
@@ -342,10 +333,7 @@ describe("corvus installer CLI", () => {
 
     // Once sibling agent-memory/ is removed, status reports no conflict or warning
     rmSync(siblingDir, { recursive: true, force: true });
-    const cleanStatusResult = statusExtension(
-      { dir: extDir },
-      { stdout: () => undefined, stderr: () => undefined },
-    );
+    const cleanStatusResult = statusExtension({ dir: extDir });
     assert.equal(cleanStatusResult.ok, true);
     assert.equal(cleanStatusResult.siblingConflict, null);
     assert.deepEqual(cleanStatusResult.warnings, []);
@@ -665,7 +653,7 @@ await new Promise((r) => setTimeout(r, 120));
     );
     writeManifest(target, manifest);
 
-    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir }, SILENT_IO);
+    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
     assert.equal(st.installed, true);
     assert.equal(st.ok, false);
     assert.equal(st.files["config.ts"], "out of date");
@@ -709,7 +697,7 @@ await new Promise((r) => setTimeout(r, 120));
     manifest.files[retiredName] = sha256Hex(retiredBytes);
     writeManifest(target, manifest);
 
-    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir }, SILENT_IO);
+    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
     assert.equal(st.installed, true);
     assert.equal(st.ok, false);
     assert.equal(st.files[retiredName], "obsolete");
@@ -743,7 +731,7 @@ await new Promise((r) => setTimeout(r, 120));
     manifest.files[retiredName] = sha256Hex(Buffer.from("// retired\n", "utf8"));
     writeManifest(target, manifest);
 
-    const st = statusExtension({ dir: extDir }, SILENT_IO);
+    const st = statusExtension({ dir: extDir });
     assert.equal(st.ok, false);
     assert.equal(st.files[retiredName], "missing");
     assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
@@ -767,11 +755,78 @@ await new Promise((r) => setTimeout(r, 120));
 
     for (const badJson of badManifestJsons) {
       writeFileSync(manifestPath, badJson);
-      const st = statusExtension({ dir: extDir }, SILENT_IO);
+      const st = statusExtension({ dir: extDir });
       assert.equal(st.ok, false);
       assert.equal(st.installed, false);
+      assert.ok(st.invalidReason);
       assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
       assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
+    }
+  });
+
+  it("supports --flag=value syntax, rejects invalid values, and projects canonical status --json keys", () => {
+    const cli = createTestCli();
+    const expectedJsonKeys = [
+      "command",
+      "files",
+      "installed",
+      "ok",
+      "sessionStart",
+      "sessionStartInjection",
+      "siblingConflict",
+      "target",
+      "version",
+      "warnings",
+    ];
+
+    // Absent target: JSON omits internal presentation fields
+    const absentJson = cli(["status", `--dir=${extDir}`, "--json"]);
+    assert.equal(absentJson.code, 1);
+    assert.deepEqual(Object.keys(JSON.parse(absentJson.stdout)).sort(), expectedJsonKeys);
+
+    // Install using --flag=value syntax
+    const inst = cli([
+      "install",
+      `--dir=${extDir}`,
+      `--mem=${memBin}`,
+      `--home=${homeDir}`,
+      "--port=9612",
+      "--session-start-injection",
+      "--session-start-max-chars=1800",
+      "--session-start-max-items=6",
+      "--session-start-timeout-ms=900",
+    ]);
+    assert.equal(inst.code, 0, inst.stderr);
+
+    const installedJson = cli(["status", `--dir=${extDir}`, "--json"]);
+    assert.equal(installedJson.code, 0, installedJson.stdout);
+    const parsed = JSON.parse(installedJson.stdout) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(parsed).sort(), expectedJsonKeys);
+    assert.deepEqual(parsed.sessionStart, {
+      enabled: true,
+      maxChars: 1800,
+      maxItems: 6,
+      timeoutMs: 900,
+    });
+
+    // Programmatic uninstallExtension returns structured result without CliIO
+    const uninst = uninstallExtension({ dir: extDir });
+    assert.deepEqual(uninst, {
+      target: join(extDir, MANAGED_EXTENSION_DIR_NAME),
+      removed: true,
+      otherExtensionsCount: 0,
+    });
+    assert.equal(uninstallExtension({ dir: extDir }).removed, false);
+
+    // Invalid --flag=value and missing values fail cleanly
+    for (const badArgs of [
+      ["install", `--dir=${extDir}`, "--port=0"],
+      ["install", `--dir=${extDir}`, "--port=70000"],
+      ["install", `--dir=${extDir}`, "--session-start-max-chars=0"],
+      ["install", "--dir"],
+      ["uninstall", `--dir=${extDir}`, "--json"],
+    ]) {
+      assert.equal(cli(badArgs).code, 1, `expected failure for ${badArgs.join(" ")}`);
     }
   });
 

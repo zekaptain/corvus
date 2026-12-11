@@ -20,7 +20,7 @@ import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type CliIO, installExtension, statusExtension } from "../src/cli/installer.ts";
+import { installExtension, statusExtension } from "../src/cli/installer.ts";
 import type {
   OmpCommandDefinition,
   OmpCommandMessage,
@@ -465,13 +465,6 @@ class SmokeOmpPi implements OmpExtensionAPI {
   }
 }
 
-function quietIO(): CliIO {
-  return {
-    stdout: () => {},
-    stderr: () => {},
-  };
-}
-
 function parseDetails(result: OmpToolResult): Record<string, unknown> {
   const text = result.content[0]?.text;
   assert.ok(text, "tool result missing text payload");
@@ -497,22 +490,19 @@ async function runPhaseA(args: SmokeArgs, tmpRoot: string): Promise<void> {
   const server = await startMemServer(args.mem, memHome, port);
   try {
     console.log("[phase-a] Installing Corvus into throwaway omp extensions dir...");
-    const installRes = installExtension(
-      {
-        dir: extensionsDir,
-        mem: args.mem,
-        home: memHome,
-        port,
-        sessionStartInjection: true,
-        sessionStartMaxChars: 300,
-        sessionStartMaxItems: 10,
-        sessionStartTimeoutMs: 2500,
-      },
-      quietIO(),
-    );
+    const installRes = installExtension({
+      dir: extensionsDir,
+      mem: args.mem,
+      home: memHome,
+      port,
+      sessionStartInjection: true,
+      sessionStartMaxChars: 300,
+      sessionStartMaxItems: 10,
+      sessionStartTimeoutMs: 2500,
+    });
     assert.equal(installRes.action, "installed");
 
-    const statusRes = statusExtension({ dir: extensionsDir }, quietIO());
+    const statusRes = statusExtension({ dir: extensionsDir });
     assert.equal(statusRes.ok, true);
     assert.equal(statusRes.installed, true);
     assert.equal(statusRes.sessionStartInjection, true);
@@ -1056,19 +1046,16 @@ async function runPhaseB(args: SmokeArgs, tmpRoot: string): Promise<void> {
 
   const server = await startMemServer(args.mem, ompMemHome, port);
   try {
-    installExtension(
-      {
-        dir: extensionsDir,
-        mem: args.mem,
-        home: ompMemHome,
-        port,
-        sessionStartInjection: true,
-        sessionStartMaxChars: 1200,
-        sessionStartMaxItems: 8,
-        sessionStartTimeoutMs: 2500,
-      },
-      quietIO(),
-    );
+    installExtension({
+      dir: extensionsDir,
+      mem: args.mem,
+      home: ompMemHome,
+      port,
+      sessionStartInjection: true,
+      sessionStartMaxChars: 1200,
+      sessionStartMaxItems: 8,
+      sessionStartTimeoutMs: 2500,
+    });
 
     const isolatedEnv = cleanEnv({
       HOME: ompHome,
