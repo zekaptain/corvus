@@ -16,7 +16,7 @@ import {
   HOOK_EVENTS,
   type OmpExtensionAPI,
   createRuntime,
-  loadSinkConfig,
+  loadExtensionConfig,
 } from "../src/extension/index.ts";
 import {
   AGENT_ID,
@@ -1037,7 +1037,7 @@ setTimeout(() => {}, 20);
     try {
       const badCfg = join(dir, "config.json");
       writeFileSync(badCfg, "{not json");
-      const loaded = loadSinkConfig(badCfg);
+      const loaded = loadExtensionConfig(badCfg);
       assert.ok(loaded.error);
 
       const errors: string[] = [];

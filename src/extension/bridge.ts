@@ -12,10 +12,10 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { DEFAULT_AGENT_ID, DEFAULT_TOOL_TIMEOUT_MS } from "./config.ts";
 import type { FailureReporter } from "./sink.ts";
 
-export const DEFAULT_BRIDGE_AGENT_ID = "oh-my-pi";
-export const DEFAULT_TOOL_TIMEOUT_MS = 15_000;
+export const DEFAULT_BRIDGE_AGENT_ID = DEFAULT_AGENT_ID;
 
 export type BridgeOp = "recall" | "remember" | "cite" | "review" | "status" | "session_context";
 

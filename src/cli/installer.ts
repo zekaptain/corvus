@@ -32,10 +32,6 @@ import {
   CONFIG_FILE_NAME,
   CORVUS_VERSION,
   DEFAULT_EXTENSIONS_DIR,
-  DEFAULT_SESSION_START_INJECTION,
-  DEFAULT_SESSION_START_MAX_CHARS,
-  DEFAULT_SESSION_START_MAX_ITEMS,
-  DEFAULT_SESSION_START_TIMEOUT_MS,
   EXTENSION_SOURCE_FILES,
   LEGACY_EXTENSION_DIR_NAME,
   MANAGED_EXTENSION_DIR_NAME,
@@ -43,6 +39,20 @@ import {
   MANIFEST_FILE_NAME,
   OWNER_MARKER,
 } from "../constants.ts";
+import {
+  DEFAULT_AGENT_MEMORY_HOME,
+  DEFAULT_AGENT_MEMORY_PORT,
+  DEFAULT_MEM_COMMAND,
+  DEFAULT_SESSION_START_CONFIG,
+  DEFAULT_SESSION_START_INJECTION,
+  DEFAULT_SESSION_START_MAX_CHARS,
+  DEFAULT_SESSION_START_MAX_ITEMS,
+  DEFAULT_SESSION_START_TIMEOUT_MS,
+  type InstalledConfigValues,
+  type SerializedConfigValues,
+  parseInstalledConfig,
+  serializeExtensionConfig,
+} from "../extension/config.ts";
 
 const PAYLOAD_FILES = [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME] as const;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -124,28 +134,7 @@ interface Manifest {
   files: Record<string, string>;
 }
 
-interface InstalledConfig {
-  managed_by?: unknown;
-  mem?: unknown;
-  home?: unknown;
-  port?: unknown;
-  spool_only?: unknown;
-  sessionStartInjection?: unknown;
-  sessionStartMaxChars?: unknown;
-  sessionStartMaxItems?: unknown;
-  sessionStartTimeoutMs?: unknown;
-}
-
-interface DesiredConfigValues {
-  memPath: string;
-  homePath: string;
-  port: number;
-  spoolOnly: boolean;
-  sessionStartInjection: boolean;
-  sessionStartMaxChars: number;
-  sessionStartMaxItems: number;
-  sessionStartTimeoutMs: number;
-}
+type DesiredConfigValues = Omit<SerializedConfigValues, "managedBy">;
 
 type InspectionResult =
   | { state: "absent" }
@@ -215,7 +204,7 @@ function resolveMemForInstall(given?: string): string {
     }
     return resolved;
   }
-  const found = findExecutableOnPath("mem");
+  const found = findExecutableOnPath(DEFAULT_MEM_COMMAND);
   if (!found) {
     throw new InstallerError(
       "could not find an executable `mem` command on PATH; pass --mem <path>",
@@ -225,7 +214,7 @@ function resolveMemForInstall(given?: string): string {
 }
 
 function resolveHome(given?: string): string {
-  const raw = given ?? process.env.AGENT_MEMORY_HOME ?? "~/.agent-memory";
+  const raw = given ?? process.env.AGENT_MEMORY_HOME ?? DEFAULT_AGENT_MEMORY_HOME;
   return resolve(expandTilde(raw));
 }
 
@@ -244,7 +233,7 @@ function resolvePort(given?: number): number {
     }
     return parsed;
   }
-  return 9494;
+  return DEFAULT_AGENT_MEMORY_PORT;
 }
 
 function resolveExtensionsDir(given?: string): string {
@@ -268,21 +257,6 @@ function resolvePositiveIntOption(
 
 function formatSessionStartSummary(status: SessionStartStatus): string {
   return `sessionStartInjection: ${status.enabled ? "enabled" : "disabled"} (maxChars=${status.maxChars}, maxItems=${status.maxItems}, timeoutMs=${status.timeoutMs})`;
-}
-
-function buildConfigBytes(cfg: DesiredConfigValues): Buffer {
-  const payload = {
-    managed_by: OWNER_MARKER,
-    mem: cfg.memPath,
-    home: cfg.homePath,
-    port: cfg.port,
-    spool_only: cfg.spoolOnly,
-    sessionStartInjection: cfg.sessionStartInjection,
-    sessionStartMaxChars: cfg.sessionStartMaxChars,
-    sessionStartMaxItems: cfg.sessionStartMaxItems,
-    sessionStartTimeoutMs: cfg.sessionStartTimeoutMs,
-  };
-  return Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
 
 function buildDesiredFiles(
@@ -309,7 +283,10 @@ function buildDesiredFiles(
     hashes[name] = sha256Hex(data);
   }
 
-  const configData = buildConfigBytes(cfg);
+  const configData = serializeExtensionConfig({
+    managedBy: OWNER_MARKER,
+    ...cfg,
+  });
   files[CONFIG_FILE_NAME] = { data: configData, mode: 0o600 };
   hashes[CONFIG_FILE_NAME] = sha256Hex(configData);
 
@@ -324,6 +301,24 @@ function buildDesiredFiles(
   };
 
   return files;
+}
+
+function isSafeManifestFileName(name: string): boolean {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    name === MANIFEST_FILE_NAME ||
+    name === "__proto__" ||
+    name === "constructor" ||
+    name === "prototype"
+  ) {
+    return false;
+  }
+  if (name.includes("/") || name.includes("\\") || name.includes("\0")) {
+    return false;
+  }
+  return true;
 }
 
 function parseManifest(manifestPath: string): Manifest | null {
@@ -347,16 +342,15 @@ function parseManifest(manifestPath: string): Manifest | null {
       return null;
     }
     const rawFiles = obj.files as Record<string, unknown>;
-    const fileKeys = Object.keys(rawFiles).sort();
-    const expectedKeys = [...PAYLOAD_FILES].sort();
-    if (
-      fileKeys.length !== expectedKeys.length ||
-      fileKeys.some((k, idx) => k !== expectedKeys[idx])
-    ) {
+    const fileKeys = Object.keys(rawFiles);
+    if (fileKeys.length === 0) {
       return null;
     }
-    const cleanFiles: Record<string, string> = {};
-    for (const key of expectedKeys) {
+    const cleanFiles = Object.create(null) as Record<string, string>;
+    for (const key of fileKeys) {
+      if (!isSafeManifestFileName(key)) {
+        return null;
+      }
       const val = rawFiles[key];
       if (typeof val !== "string" || !SHA256_RE.test(val)) {
         return null;
@@ -373,16 +367,14 @@ function parseManifest(manifestPath: string): Manifest | null {
   }
 }
 
-function readInstalledConfig(configPath: string): InstalledConfig | null {
+function readInstalledConfig(configPath: string): InstalledConfigValues | null {
   try {
     const st = lstatSync(configPath);
     if (st.isSymbolicLink() || !st.isFile()) {
       return null;
     }
     const parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as InstalledConfig)
-      : null;
+    return parseInstalledConfig(parsed);
   } catch {
     return null;
   }
@@ -417,7 +409,8 @@ function inspectTarget(target: string): InspectionResult {
     };
   }
 
-  const managedSet = new Set<string>(MANAGED_FILES);
+  const manifestFiles = Object.keys(manifest.files);
+  const managedSet = new Set<string>([...manifestFiles, MANIFEST_FILE_NAME]);
   const entries = readdirSync(target);
   const extras = entries.filter((name) => !managedSet.has(name)).sort();
   if (extras.length > 0) {
@@ -446,13 +439,18 @@ function inspectTarget(target: string): InspectionResult {
   const missing: string[] = [];
   const diskBytes: Record<string, Buffer> = {};
 
-  for (const name of PAYLOAD_FILES) {
+  for (const name of manifestFiles) {
     const filePath = join(target, name);
-    if (!existsSync(filePath)) {
-      missing.push(name);
-      continue;
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        missing.push(name);
+        continue;
+      }
+      throw err;
     }
-    const bytes = readFileSync(filePath);
     diskBytes[name] = bytes;
     if (sha256Hex(bytes) !== manifest.files[name]) {
       modified.push(name);
@@ -470,9 +468,10 @@ function inspectTarget(target: string): InspectionResult {
 
 function writeAtomic(filePath: string, data: Buffer, mode: number): void {
   const dir = dirname(filePath);
-  const tempDir = mkdtempSync(join(dir, ".tmp-"));
-  const tempFile = join(tempDir, "part");
+  let tempDir: string | null = null;
   try {
+    tempDir = mkdtempSync(join(dir, ".tmp-"));
+    const tempFile = join(tempDir, "part");
     writeFileSync(tempFile, data);
     chmodSync(tempFile, mode);
     renameSync(tempFile, filePath);
@@ -481,7 +480,9 @@ function writeAtomic(filePath: string, data: Buffer, mode: number): void {
       `${filePath} cannot be written (${err instanceof Error ? err.message : err}); nothing was changed`,
     );
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -597,8 +598,8 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
 
   const target = join(extensionsDir, MANAGED_EXTENSION_DIR_NAME);
   const desired = buildDesiredFiles(sourceDir, {
-    memPath,
-    homePath,
+    mem: memPath,
+    home: homePath,
     port,
     spoolOnly,
     sessionStartInjection,
@@ -635,10 +636,19 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
       );
     }
 
-    const unchanged = MANAGED_FILES.every((name) => {
-      const onDisk = readFileSync(join(target, name));
-      return onDisk.equals(desired[name].data);
-    });
+    const payloadSet = new Set<string>(PAYLOAD_FILES);
+    const retiredFiles = Object.keys(inspected.manifest.files).filter(
+      (name) => !payloadSet.has(name),
+    );
+    const unchanged =
+      retiredFiles.length === 0 &&
+      MANAGED_FILES.every((name) => {
+        const onDisk =
+          name === MANIFEST_FILE_NAME
+            ? readFileSync(join(target, name))
+            : inspected.diskBytes[name];
+        return Boolean(onDisk?.equals(desired[name].data));
+      });
     if (unchanged) {
       io.stdout(`already installed in ${target}; nothing to change`);
       io.stdout(`runs: ${formatMemCommand(memPath, homePath, port, spoolOnly)}`);
@@ -656,15 +666,69 @@ export function installExtension(options: InstallOptions, io: CliIO = defaultIO(
       };
     }
 
-    for (const name of PAYLOAD_FILES) {
-      const dest = join(target, name);
-      const { data, mode } = desired[name];
-      if (!inspected.diskBytes[name]?.equals(data)) {
-        writeAtomic(dest, data, mode);
+    const writtenRollbacks: Array<{
+      path: string;
+      previous?: Buffer;
+      mode: number;
+    }> = [];
+    const removedRollbacks: Array<{
+      path: string;
+      previous: Buffer;
+      mode: number;
+    }> = [];
+    try {
+      for (const name of PAYLOAD_FILES) {
+        const dest = join(target, name);
+        const { data, mode } = desired[name];
+        const previous = inspected.diskBytes[name];
+        if (!previous?.equals(data)) {
+          const prevMode = previous ? statSync(dest).mode & 0o777 : mode;
+          writeAtomic(dest, data, mode);
+          writtenRollbacks.push({ path: dest, previous, mode: prevMode });
+        }
       }
+      for (const name of retiredFiles) {
+        const retiredPath = join(target, name);
+        const prevBytes = inspected.diskBytes[name];
+        let prevMode = 0o644;
+        try {
+          prevMode = statSync(retiredPath).mode & 0o777;
+          unlinkSync(retiredPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            continue;
+          }
+          throw new InstallerError(
+            `${retiredPath} cannot be removed (${err instanceof Error ? err.message : err}); nothing was changed`,
+          );
+        }
+        if (prevBytes !== undefined) {
+          removedRollbacks.push({ path: retiredPath, previous: prevBytes, mode: prevMode });
+        }
+      }
+      const manifestEntry = desired[MANIFEST_FILE_NAME];
+      writeAtomic(join(target, MANIFEST_FILE_NAME), manifestEntry.data, manifestEntry.mode);
+    } catch (err) {
+      for (const removed of removedRollbacks.reverse()) {
+        try {
+          writeAtomic(removed.path, removed.previous, removed.mode);
+        } catch {
+          // Best-effort rollback.
+        }
+      }
+      for (const written of writtenRollbacks.reverse()) {
+        try {
+          if (written.previous !== undefined) {
+            writeAtomic(written.path, written.previous, written.mode);
+          } else {
+            unlinkSync(written.path);
+          }
+        } catch {
+          // Best-effort rollback.
+        }
+      }
+      throw err;
     }
-    const manifestEntry = desired[MANIFEST_FILE_NAME];
-    writeAtomic(join(target, MANIFEST_FILE_NAME), manifestEntry.data, manifestEntry.mode);
 
     io.stdout(`updated ${OWNER_MARKER} extension in ${target}`);
     io.stdout(`runs: ${formatMemCommand(memPath, homePath, port, spoolOnly)}`);
@@ -778,74 +842,38 @@ export function statusExtension(options: StatusOptions, io: CliIO = defaultIO())
       ? resolveMemForStatus(options.mem)
       : process.env.AGENT_MEMORY_MEM
         ? resolveMemForStatus(process.env.AGENT_MEMORY_MEM)
-        : typeof installedCfg?.mem === "string" && installedCfg.mem
-          ? installedCfg.mem
-          : (findExecutableOnPath("mem") ?? "mem");
+        : (installedCfg?.mem ?? findExecutableOnPath(DEFAULT_MEM_COMMAND) ?? DEFAULT_MEM_COMMAND);
 
   const homePath = resolveHome(
-    options.home ??
-      (process.env.AGENT_MEMORY_HOME
-        ? undefined
-        : typeof installedCfg?.home === "string"
-          ? installedCfg.home
-          : undefined),
+    options.home ?? (process.env.AGENT_MEMORY_HOME ? undefined : installedCfg?.home),
   );
   const port = resolvePort(
-    options.port ??
-      (process.env.AGENT_MEMORY_PORT
-        ? undefined
-        : typeof installedCfg?.port === "number"
-          ? installedCfg.port
-          : undefined),
+    options.port ?? (process.env.AGENT_MEMORY_PORT ? undefined : installedCfg?.port),
   );
-  const spoolOnly =
-    options.spoolOnly ??
-    (typeof installedCfg?.spool_only === "boolean" ? installedCfg.spool_only : false);
+  const spoolOnly = options.spoolOnly ?? installedCfg?.spoolOnly ?? false;
 
-  const installedSessionStartInjection =
-    typeof installedCfg?.sessionStartInjection === "boolean"
-      ? installedCfg.sessionStartInjection
-      : DEFAULT_SESSION_START_INJECTION;
-  const installedMaxChars =
-    typeof installedCfg?.sessionStartMaxChars === "number" &&
-    Number.isInteger(installedCfg.sessionStartMaxChars) &&
-    installedCfg.sessionStartMaxChars > 0
-      ? installedCfg.sessionStartMaxChars
-      : DEFAULT_SESSION_START_MAX_CHARS;
-  const installedMaxItems =
-    typeof installedCfg?.sessionStartMaxItems === "number" &&
-    Number.isInteger(installedCfg.sessionStartMaxItems) &&
-    installedCfg.sessionStartMaxItems > 0
-      ? installedCfg.sessionStartMaxItems
-      : DEFAULT_SESSION_START_MAX_ITEMS;
-  const installedTimeoutMs =
-    typeof installedCfg?.sessionStartTimeoutMs === "number" &&
-    Number.isInteger(installedCfg.sessionStartTimeoutMs) &&
-    installedCfg.sessionStartTimeoutMs > 0
-      ? installedCfg.sessionStartTimeoutMs
-      : DEFAULT_SESSION_START_TIMEOUT_MS;
-
+  const installedSessionStart = installedCfg?.sessionStart ?? DEFAULT_SESSION_START_CONFIG;
   const comparedSessionStartInjection =
-    options.sessionStartInjection ?? installedSessionStartInjection;
+    options.sessionStartInjection ?? installedSessionStart.enabled;
   const comparedMaxChars = resolvePositiveIntOption(
     options.sessionStartMaxChars,
     "--session-start-max-chars",
-    installedMaxChars,
+    installedSessionStart.maxChars,
   );
   const comparedMaxItems = resolvePositiveIntOption(
     options.sessionStartMaxItems,
     "--session-start-max-items",
-    installedMaxItems,
+    installedSessionStart.maxItems,
   );
   const comparedTimeoutMs = resolvePositiveIntOption(
     options.sessionStartTimeoutMs,
     "--session-start-timeout-ms",
-    installedTimeoutMs,
+    installedSessionStart.timeoutMs,
   );
 
   const desired = buildDesiredFiles(sourceDir, {
-    memPath: memForComparison,
-    homePath,
+    mem: memForComparison,
+    home: homePath,
     port,
     spoolOnly,
     sessionStartInjection: comparedSessionStartInjection,
@@ -855,33 +883,49 @@ export function statusExtension(options: StatusOptions, io: CliIO = defaultIO())
   });
 
   const fileStates: Record<string, string> = {};
+  const payloadSet = new Set<string>(PAYLOAD_FILES);
+  const missingSet = new Set<string>(inspected.missing);
+  const modifiedSet = new Set<string>(inspected.modified);
   for (const name of PAYLOAD_FILES) {
-    if (inspected.missing.includes(name)) {
+    if (missingSet.has(name)) {
       fileStates[name] = "missing";
-    } else if (inspected.modified.includes(name)) {
+    } else if (modifiedSet.has(name)) {
       fileStates[name] = "modified";
+    } else if (!Object.hasOwn(inspected.manifest.files, name)) {
+      fileStates[name] = "out of date";
     } else if (inspected.diskBytes[name]?.equals(desired[name].data)) {
       fileStates[name] = "installed";
     } else {
       fileStates[name] = name === CONFIG_FILE_NAME ? "differs" : "out of date";
     }
   }
+  for (const name of Object.keys(inspected.manifest.files)) {
+    if (payloadSet.has(name)) {
+      continue;
+    }
+    if (missingSet.has(name)) {
+      fileStates[name] = "missing";
+    } else if (modifiedSet.has(name)) {
+      fileStates[name] = "modified";
+    } else {
+      fileStates[name] = "obsolete";
+    }
+  }
 
-  const command =
-    typeof installedCfg?.mem === "string"
-      ? formatMemCommand(
-          installedCfg.mem,
-          typeof installedCfg.home === "string" ? installedCfg.home : undefined,
-          typeof installedCfg.port === "number" ? installedCfg.port : undefined,
-          installedCfg.spool_only === true,
-        )
-      : null;
+  const command = installedCfg?.mem
+    ? formatMemCommand(
+        installedCfg.mem,
+        installedCfg.home,
+        installedCfg.port,
+        installedCfg.spoolOnly,
+      )
+    : null;
 
   const sessionStartStatus: SessionStartStatus = {
-    enabled: installedSessionStartInjection,
-    maxChars: installedMaxChars,
-    maxItems: installedMaxItems,
-    timeoutMs: installedTimeoutMs,
+    enabled: installedSessionStart.enabled,
+    maxChars: installedSessionStart.maxChars,
+    maxItems: installedSessionStart.maxItems,
+    timeoutMs: installedSessionStart.timeoutMs,
   };
 
   const ok =
@@ -895,7 +939,7 @@ export function statusExtension(options: StatusOptions, io: CliIO = defaultIO())
     version: inspected.manifest.version,
     files: fileStates,
     command,
-    sessionStartInjection: installedSessionStartInjection,
+    sessionStartInjection: installedSessionStart.enabled,
     sessionStart: sessionStartStatus,
     siblingConflict: sibling?.path ?? null,
     warnings,
@@ -965,10 +1009,14 @@ export function uninstallExtension(
   }
 
   try {
-    for (const name of MANAGED_FILES) {
+    for (const name of [...Object.keys(inspected.manifest.files), MANIFEST_FILE_NAME]) {
       const filePath = join(target, name);
-      if (existsSync(filePath)) {
+      try {
         unlinkSync(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
       }
     }
     rmdirSync(target);

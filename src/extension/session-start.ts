@@ -11,24 +11,11 @@
  */
 
 import type { BridgeClient } from "./bridge.ts";
+import { type SessionStartConfig, parseSessionStartEnvOverride } from "./config.ts";
 import type { OmpContext, OmpSessionEntry } from "./mapper.ts";
 import type { FailureReporter } from "./sink.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
-
-export interface SessionStartConfig {
-  enabled: boolean;
-  maxChars: number;
-  maxItems: number;
-  timeoutMs: number;
-}
-
-export const DEFAULT_SESSION_START_CONFIG: SessionStartConfig = {
-  enabled: false,
-  maxChars: 2400,
-  maxItems: 12,
-  timeoutMs: 1500,
-};
 
 export interface SessionContextResult {
   degraded?: boolean;
@@ -60,25 +47,6 @@ export function formatCitationFooter(retrievalId: string): string {
 }
 
 const RESERVED_FOOTER_CHARS = formatCitationFooter(SAMPLE_UUID).length;
-
-export function parseSessionStartEnvOverride(
-  raw: string | undefined = process.env.CORVUS_SESSION_START_INJECTION,
-): boolean | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) {
-    return undefined;
-  }
-  if (normalized === "1" || normalized === "true") {
-    return true;
-  }
-  if (normalized === "0" || normalized === "false") {
-    return false;
-  }
-  return undefined;
-}
 
 export function isSessionStartEnabled(config: SessionStartConfig): boolean {
   return parseSessionStartEnvOverride() ?? config.enabled;
