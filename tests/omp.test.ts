@@ -2,7 +2,6 @@ import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
 
 import {
-  type OmpCommandMessage,
   type OmpContext,
   OmpHost,
   projectOf,
@@ -14,6 +13,28 @@ import {
   readSessionId,
   readSessionRef,
 } from "../src/extension/omp.ts";
+import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
+
+function fail(message = "boom"): () => never {
+  return () => {
+    throw new Error(message);
+  };
+}
+
+function captureStderr(fn: () => void): string[] {
+  const chunks: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    chunks.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    fn();
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  return chunks;
+}
 
 describe("omp host adapter and defensive readers", () => {
   it("extracts project name from POSIX and Windows paths", () => {
@@ -30,17 +51,13 @@ describe("omp host adapter and defensive readers", () => {
   });
 
   it("reads session ref and falls back safely when sessionManager throws", () => {
-    const validCtx: OmpContext = {
-      cwd: "/tmp/repos/corvus/",
-      sessionManager: {
-        getSessionId: () => "  sid-1  ",
-        getSessionFile: () => "/tmp/sessions/sid-1.jsonl",
-        getLeafId: () => "leaf-9",
-        getEntries: () => [{ type: "message", id: "e1" }],
-        getBranch: () => [{ type: "message", id: "b1" }],
-        getHeader: () => ({ timestamp: "2026-11-25T03:00:00.000Z" }),
-      },
-    };
+    const sm = new FakeSessionManager("  sid-1  ", {
+      sessionFile: "/tmp/sessions/sid-1.jsonl",
+      entries: [{ type: "message", id: "e1" }],
+      branchEntries: [{ type: "message", id: "b1" }],
+      headerTs: "2026-11-25T03:00:00.000Z",
+    });
+    const validCtx: OmpContext = { cwd: "/tmp/repos/corvus/", sessionManager: sm };
 
     assert.deepEqual(readSessionRef(validCtx), {
       harnessSessionId: "sid-1",
@@ -48,16 +65,14 @@ describe("omp host adapter and defensive readers", () => {
       project: "corvus",
     });
     assert.equal(readSessionFile(validCtx), "/tmp/sessions/sid-1.jsonl");
-    assert.equal(readLeafId(validCtx), "leaf-9");
+    assert.equal(readLeafId(validCtx), "b1");
     assert.deepEqual(readEntries(validCtx), [{ type: "message", id: "e1" }]);
     assert.deepEqual(readBranchEntries(validCtx), [{ type: "message", id: "b1" }]);
     assert.equal(readHeaderTimestamp(validCtx), "2026-11-25T03:00:00.000Z");
 
     // Falls back from getBranch to getEntries when getBranch is absent
     const entriesOnlyCtx: OmpContext = {
-      sessionManager: {
-        getEntries: () => [{ type: "message", id: "e-only" }],
-      },
+      sessionManager: { getEntries: () => [{ type: "message", id: "e-only" }] },
     };
     assert.deepEqual(readBranchEntries(entriesOnlyCtx), [{ type: "message", id: "e-only" }]);
 
@@ -65,24 +80,12 @@ describe("omp host adapter and defensive readers", () => {
     const brokenCtx: OmpContext = {
       cwd: "   ",
       sessionManager: {
-        getSessionId: () => {
-          throw new Error("boom");
-        },
-        getSessionFile: () => {
-          throw new Error("boom");
-        },
-        getLeafId: () => {
-          throw new Error("boom");
-        },
-        getEntries: () => {
-          throw new Error("boom");
-        },
-        getBranch: () => {
-          throw new Error("boom");
-        },
-        getHeader: () => {
-          throw new Error("boom");
-        },
+        getSessionId: fail(),
+        getSessionFile: fail(),
+        getLeafId: fail(),
+        getEntries: fail(),
+        getBranch: fail(),
+        getHeader: fail(),
       },
     };
 
@@ -117,37 +120,22 @@ describe("omp host adapter and defensive readers", () => {
     assert.deepEqual(uiNotices, [{ msg: "corvus: ui warning", level: "warning" }]);
 
     // Falls back to stderr when ui.notify throws
-    const stderrChunks: string[] = [];
-    const origWrite = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: string | Uint8Array) => {
-      stderrChunks.push(String(chunk));
-      return true;
-    }) as typeof process.stderr.write;
-    try {
+    const stderrChunks = captureStderr(() => {
       const throwingHost = new OmpHost();
-      throwingHost.rememberContext({
-        hasUI: true,
-        ui: {
-          notify: () => {
-            throw new Error("ui crashed");
-          },
-        },
-      });
+      throwingHost.rememberContext({ hasUI: true, ui: { notify: fail("ui crashed") } });
       throwingHost.emitWarning("corvus: fallback stderr");
-    } finally {
-      process.stderr.write = origWrite;
-    }
+    });
     assert.deepEqual(stderrChunks, ["corvus: fallback stderr\n"]);
   });
 
   it("emits command output via sendMessage, notify, and setStatus while tolerating throwing host callbacks", () => {
     const host = new OmpHost();
-    const sent: OmpCommandMessage[] = [];
+    const pi = new FakePi();
     const notices: Array<{ msg: string; level?: string }> = [];
     const statuses: Array<{ key: string; text: string }> = [];
 
     const okResult = host.emitCommandOutput(
-      { sendMessage: (msg) => sent.push(msg) },
+      pi,
       {
         hasUI: true,
         ui: {
@@ -165,7 +153,7 @@ describe("omp host adapter and defensive readers", () => {
       },
     );
     assert.deepEqual(okResult, { content: "Corvus Status" });
-    assert.deepEqual(sent, [
+    assert.deepEqual(pi.sentMessages, [
       { customType: "corvus-command", content: "Corvus Status", display: true },
     ]);
     assert.deepEqual(notices, [{ msg: "corvus: ok", level: "info" }]);
@@ -173,22 +161,8 @@ describe("omp host adapter and defensive readers", () => {
 
     // Throwing host callbacks never crash command emission
     const safeResult = host.emitCommandOutput(
-      {
-        sendMessage: () => {
-          throw new Error("send failed");
-        },
-      },
-      {
-        hasUI: true,
-        ui: {
-          notify: () => {
-            throw new Error("notify failed");
-          },
-          setStatus: () => {
-            throw new Error("status failed");
-          },
-        },
-      },
+      { sendMessage: fail("send failed") },
+      { hasUI: true, ui: { notify: fail("notify failed"), setStatus: fail("status failed") } },
       {
         customType: "corvus-command",
         content: "Still returned",
