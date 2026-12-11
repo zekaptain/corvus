@@ -12,13 +12,7 @@
 
 import type { BridgePort, BridgeStatusSnapshot } from "./bridge.ts";
 import { type OmpContext, projectOf } from "./mapper.ts";
-import {
-  type SessionContextResult,
-  type SessionStartInjector,
-  type SessionStartStatusSnapshot,
-  composeInjectedContent,
-  computeBridgeMaxChars,
-} from "./session-start.ts";
+import type { SessionStartInjector, SessionStartStatusSnapshot } from "./session-start.ts";
 import type { RecordSink, SinkStatusSnapshot } from "./sink.ts";
 
 export const CORVUS_COMMAND_NAME = "corvus";
@@ -282,61 +276,33 @@ async function handleInjectPreview(
   ctx: OmpContext | undefined,
   options: CommandRegistrationOptions,
 ): Promise<OmpCommandResult> {
-  const session = sessionFromContext(ctx);
-  if (!options.bridge || !options.injector) {
+  if (!options.injector) {
     const reason = options.disabledReason ?? "memory bridge is disabled";
     const msg = `Session-start injection preview unavailable (${reason}).`;
     return emitOutput(pi, ctx, msg, msg, "warning");
   }
-  if (!session.harnessSessionId) {
+
+  const preview = await options.injector.preview(ctx);
+  if (preview.kind === "no_session") {
     const msg =
       "Session-start injection preview unavailable (missing active session id from sessionManager).";
     return emitOutput(pi, ctx, msg, msg, "warning");
   }
-
-  const injSnap = options.injector.statusSnapshot(session.harnessSessionId, ctx);
-  const bridgeMaxChars = computeBridgeMaxChars(injSnap.maxChars);
-  const res = await options.bridge.call<SessionContextResult>(
-    "session_context",
-    {
-      harnessSessionId: session.harnessSessionId,
-      cwd: session.cwd,
-      project: session.project,
-    },
-    {
-      max_chars: bridgeMaxChars,
-      max_items: injSnap.maxItems,
-    },
-    { timeoutMs: injSnap.timeoutMs },
-  );
-
-  if (!res.ok) {
-    const msg = `Session-start injection preview failed (${res.error.code}: ${res.error.message}).`;
+  if (preview.kind === "error") {
+    const msg = `Session-start injection preview failed (${preview.code}: ${preview.message}).`;
     return emitOutput(pi, ctx, msg, msg, "warning");
   }
-
-  const data = res.result;
-  if (!data || data.degraded) {
-    const reason = data?.reason ?? "ledger unreachable";
-    const msg = `Session-start injection preview unavailable: memory ledger unreachable (${reason}).`;
+  if (preview.kind === "degraded") {
+    const msg = `Session-start injection preview unavailable: memory ledger unreachable (${preview.reason}).`;
     return emitOutput(pi, ctx, msg, msg, "warning");
   }
-
-  const retrievalId = data.retrieval_id ?? null;
-  const shown = typeof data.shown_count === "number" ? data.shown_count : 0;
-  const notShown = typeof data.not_shown_count === "number" ? data.not_shown_count : 0;
-  const rawText = typeof data.text === "string" ? data.text : "";
-
-  const composed = rawText.trim()
-    ? composeInjectedContent(rawText, retrievalId, injSnap.maxChars)
-    : null;
 
   const header = [
-    `Session-start injection preview (enabled=${injSnap.enabled}, source=${injSnap.source})`,
-    `retrieval_id=${retrievalId ?? "none"} shown_count=${shown} not_shown_count=${notShown} char_count=${composed ? composed.length : 0}/${injSnap.maxChars}`,
+    `Session-start injection preview (enabled=${preview.status.enabled}, source=${preview.status.source})`,
+    `retrieval_id=${preview.retrievalId ?? "none"} shown_count=${preview.shownCount} not_shown_count=${preview.notShownCount} char_count=${preview.content ? preview.content.length : 0}/${preview.maxChars}`,
   ];
 
-  if (!composed) {
+  if (!preview.content) {
     const content = [
       ...header,
       "No active memories matched for this session/project (nothing would be injected).",
@@ -345,17 +311,17 @@ async function handleInjectPreview(
       pi,
       ctx,
       content,
-      `corvus inject preview: 0 memories (${notShown} not shown)`,
+      `corvus inject preview: 0 memories (${preview.notShownCount} not shown)`,
       "info",
     );
   }
 
-  const content = [...header, "---", composed].join("\n");
+  const content = [...header, "---", preview.content].join("\n");
   return emitOutput(
     pi,
     ctx,
     content,
-    `corvus inject preview: ${shown} shown, ${notShown} overflow (${composed.length}/${injSnap.maxChars} chars)`,
+    `corvus inject preview: ${preview.shownCount} shown, ${preview.notShownCount} overflow (${preview.content.length}/${preview.maxChars} chars)`,
     "info",
   );
 }
