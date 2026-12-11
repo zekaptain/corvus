@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -29,7 +29,7 @@ describe("BridgeClient — NDJSON transport", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("builds mem bridge CLI arguments cleanly", () => {
+  it("builds mem bridge CLI args", () => {
     assert.deepEqual(buildBridgeArgs({ mem: "mem" }), ["bridge", "--agent", "oh-my-pi"]);
     assert.deepEqual(
       buildBridgeArgs({
@@ -42,7 +42,7 @@ describe("BridgeClient — NDJSON transport", () => {
     );
   });
 
-  it("lazily spawns once, forwards envelope fields, and parses chunked/out-of-order NDJSON responses", async () => {
+  it("spawns lazily once and matches chunked out-of-order responses", async () => {
     const argvLog = join(tempDir, "argv.log");
     const spawnCountLog = join(tempDir, "spawns.log");
     const fakeMem = writeFakeBridgeScript(
@@ -178,10 +178,17 @@ function handle(req: Record<string, unknown>) {
 
     client.close();
     assert.equal(client.statusSnapshot().running, false);
+    assert.equal(client.statusSnapshot().closed, true);
+    const resAfterClose = await client.call("status", { harnessSessionId: "sid-1" });
+    assert.equal(resAfterClose.ok, false);
+    if (!resAfterClose.ok) {
+      assert.equal(resAfterClose.error.code, "closed");
+      assert.equal(resAfterClose.transportFailure, true);
+    }
     assert.deepEqual(warnings, []);
   });
 
-  it("refuses blank harnessSessionId without spawning mem bridge", async () => {
+  it("rejects blank harnessSessionId without spawning", async () => {
     const spawnLog = join(tempDir, "should-not-exist");
     const fakeMem = writeFakeBridgeScript(
       tempDir,
@@ -203,7 +210,7 @@ writeFileSync(${JSON.stringify(spawnLog)}, "spawned");
     client.close();
   });
 
-  it("enforces timeoutMs, kills a wedged child, reports once, and respawns cleanly on next call", async () => {
+  it("kills wedged child on timeout, warns once, and respawns", async () => {
     const pidsFile = join(tempDir, "pids.log");
     const fakeMem = writeFakeBridgeScript(
       tempDir,
@@ -233,7 +240,7 @@ process.stdin.on("data", (chunk) => {
     );
 
     const warnings: string[] = [];
-    const client = new BridgeClient({ mem: fakeMem, toolTimeoutMs: 80 }, (msg) =>
+    const client = new BridgeClient({ mem: fakeMem, toolTimeoutMs: 150 }, (msg) =>
       warnings.push(msg),
     );
 
@@ -255,7 +262,12 @@ process.stdin.on("data", (chunk) => {
     assert.equal(warnings.length, 1);
 
     // Call 3 succeeds on a freshly spawned child.
-    const res3 = await client.call("status", { harnessSessionId: "sid-timeout" }, {});
+    const res3 = await client.call(
+      "status",
+      { harnessSessionId: "sid-timeout" },
+      {},
+      { timeoutMs: 1000 },
+    );
     assert.equal(res3.ok, true);
     assert.equal(client.isHealthy(), true);
     const pids = readFileSync(pidsFile, "utf8").trim().split("\n");
@@ -265,11 +277,13 @@ process.stdin.on("data", (chunk) => {
     client.close();
   });
 
-  it("handles pre-aborted and mid-flight AbortSignal cancellation and respawns cleanly", async () => {
+  it("cancels pre-aborted and mid-flight AbortSignal calls and respawns", async () => {
     const pidsFile = join(tempDir, "abort-pids.log");
+    const bridgeSpawnMarker = join(tempDir, "bridge-spawned");
     const fakeMem = writeFakeBridgeScript(
       tempDir,
-      `import { appendFileSync } from "node:fs";
+      `import { appendFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(bridgeSpawnMarker)}, "1\\n");
 appendFileSync(${JSON.stringify(pidsFile)}, String(process.pid) + "\\n");
 
 let buf = "";
@@ -316,6 +330,7 @@ process.stdin.on("data", (chunk) => {
       assert.equal(res0.transportFailure, true);
     }
     assert.equal(client.statusSnapshot().running, false);
+    assert.equal(existsSync(bridgeSpawnMarker), false);
 
     // Mid-flight abort resolves promptly and tears down the wedged child.
     const controller = new AbortController();
@@ -341,7 +356,7 @@ process.stdin.on("data", (chunk) => {
     client.close();
   });
 
-  it("reports missing mem binary and crashing bridge strictly once across calls", async () => {
+  it("reports missing binary and crashing bridge once", async () => {
     const warnings1: string[] = [];
     const missingClient = new BridgeClient({ mem: "/nonexistent/mem-missing" }, (msg) =>
       warnings1.push(msg),
@@ -369,7 +384,68 @@ process.stdin.on("data", (chunk) => {
     deadClient.close();
   });
 
-  it("keeps the event loop alive while a call is in flight, then exits promptly with idle unref'd bridge", () => {
+  it("handles malformed and non-object JSON stdout as protocol_error and respawns", async () => {
+    const modeFile = join(tempDir, "protocol-mode");
+    const fakeMem = writeFakeBridgeScript(
+      tempDir,
+      `import { readFileSync } from "node:fs";
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (line) {
+      const req = JSON.parse(line);
+      const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+      if (mode === "bad-json") {
+        process.stdout.write("{not-valid-json\\n");
+      } else if (mode === "non-object") {
+        process.stdout.write("[1, 2, 3]\\n");
+      } else {
+        process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { recovered: true } }) + "\\n");
+      }
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`,
+    );
+
+    const warnings: string[] = [];
+    const client = new BridgeClient({ mem: fakeMem }, (msg) => warnings.push(msg));
+
+    writeFileSync(modeFile, "bad-json");
+    const r1 = await client.call("status", { harnessSessionId: "sid-proto" });
+    assert.equal(r1.ok, false);
+    if (!r1.ok) {
+      assert.equal(r1.error.code, "protocol_error");
+      assert.equal(r1.transportFailure, true);
+    }
+    assert.equal(client.statusSnapshot().running, false);
+    assert.equal(warnings.length, 1);
+
+    writeFileSync(modeFile, "non-object");
+    const r2 = await client.call("status", { harnessSessionId: "sid-proto" });
+    assert.equal(r2.ok, false);
+    if (!r2.ok) {
+      assert.equal(r2.error.code, "protocol_error");
+      assert.equal(r2.transportFailure, true);
+    }
+    assert.equal(warnings.length, 1);
+
+    writeFileSync(modeFile, "ok");
+    const r3 = await client.call("status", { harnessSessionId: "sid-proto" });
+    assert.equal(r3.ok, true);
+    if (r3.ok) {
+      assert.equal(r3.result.recovered, true);
+    }
+    client.close();
+  });
+
+  it("keeps event loop alive during calls and exits promptly when idle", () => {
     const pidFile = join(tempDir, "live-bridge.pid");
     const fakeMem = writeFakeBridgeScript(
       tempDir,
@@ -404,8 +480,17 @@ setTimeout(() => {}, 15000);
       runner,
       `import { BridgeClient } from ${JSON.stringify(bridgePath)};
 const client = new BridgeClient({ mem: ${JSON.stringify(fakeMem)} }, () => {});
+let closedEarly = false;
+process.once("beforeExit", () => {
+  closedEarly = true;
+  client.close();
+});
 const res = await client.call("status", { harnessSessionId: "sid-unref" }, {});
-console.log(JSON.stringify(res));
+if (!res.ok || closedEarly) {
+  console.error("unexpected failure", { res, closedEarly });
+  process.exit(2);
+}
+console.log(JSON.stringify({ ok: res.ok, closedEarly }));
 // Intentionally do not call client.close(); process should exit immediately after call settles.
 `,
     );
@@ -417,9 +502,13 @@ console.log(JSON.stringify(res));
     });
     const elapsed = Date.now() - t0;
     assert.equal(proc.exitCode, 0, proc.stderr.toString());
-    const out = JSON.parse(proc.stdout.toString().trim()) as { ok: boolean };
+    const out = JSON.parse(proc.stdout.toString().trim()) as { ok: boolean; closedEarly: boolean };
     assert.equal(out.ok, true);
-    assert.ok(elapsed < 2_000, `expected prompt exit with unref'd bridge, took ${elapsed}ms`);
+    assert.equal(out.closedEarly, false);
+    assert.ok(
+      elapsed >= 40 && elapsed < 2_000,
+      `expected prompt exit after response with unref'd bridge, took ${elapsed}ms`,
+    );
 
     try {
       const pid = Number(readFileSync(pidFile, "utf8").trim());

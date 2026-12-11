@@ -9,7 +9,7 @@
 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BridgeClient } from "./bridge.ts";
+import { BridgeClient, type BridgePort } from "./bridge.ts";
 import {
   type OmpCommandDefinition,
   type OmpCommandMessage,
@@ -59,6 +59,7 @@ export const HOOK_EVENTS = [
 export interface ExtensionOptions {
   configPath?: string;
   config?: ExtensionConfig;
+  bridge?: BridgePort;
   report?: FailureReporter;
   clock?: () => string;
 }
@@ -72,7 +73,7 @@ export interface CaptureRuntime {
   closeNow: () => void;
   readonly mapper: OmpMapper;
   readonly sink: RecordSink | null;
-  readonly bridge: BridgeClient | null;
+  readonly bridge: BridgePort | null;
   readonly injector: SessionStartInjector | null;
 }
 
@@ -122,22 +123,24 @@ export function createRuntime(
   }
 
   let sink: RecordSink | null = null;
-  let bridge: BridgeClient | null = null;
+  let bridge: BridgePort | null = null;
   let injector: SessionStartInjector | null = null;
   const toolTimeoutMs = resolvedConfig?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 
   if (resolvedConfig) {
     sink = new RecordSink(resolvedConfig, reportSink);
     const sessionStartCfg = toSessionStartConfig(resolvedConfig);
-    bridge = new BridgeClient(
-      {
-        mem: resolvedConfig.mem,
-        home: resolvedConfig.home,
-        port: resolvedConfig.port,
-        toolTimeoutMs,
-      },
-      emitWarning,
-    );
+    bridge =
+      options.bridge ??
+      new BridgeClient(
+        {
+          mem: resolvedConfig.mem,
+          home: resolvedConfig.home,
+          port: resolvedConfig.port,
+          toolTimeoutMs,
+        },
+        emitWarning,
+      );
     injector = new SessionStartInjector(bridge, sessionStartCfg, emitWarning);
   } else if (configError) {
     reportSink(`corvus: capture disabled; ${configError}`);

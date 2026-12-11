@@ -10,7 +10,7 @@
  * - Never exposes any `approve` subcommand (approval remains terminal-only via `mem review`).
  */
 
-import type { BridgeClient, BridgeStatusSnapshot } from "./bridge.ts";
+import type { BridgePort, BridgeStatusSnapshot } from "./bridge.ts";
 import { type OmpContext, projectOf } from "./mapper.ts";
 import {
   type SessionContextResult,
@@ -53,7 +53,7 @@ export interface OmpCommandRegistrar {
 
 export interface CommandRegistrationOptions {
   sink: RecordSink | null;
-  bridge: BridgeClient | null;
+  bridge: BridgePort | null;
   injector: SessionStartInjector | null;
   disabledReason?: string;
   statusTimeoutMs?: number;
