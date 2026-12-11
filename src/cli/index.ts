@@ -10,29 +10,42 @@ import {
   DEFAULT_SESSION_START_MAX_ITEMS,
   DEFAULT_SESSION_START_TIMEOUT_MS,
   MANAGED_EXTENSION_DIR_NAME,
+  OWNER_MARKER,
 } from "../constants.ts";
 import {
-  type CliIO,
+  type ExtensionTargetOptions,
+  type InstallResult,
   InstallerError,
+  type SessionStartStatus,
+  type StatusResult,
+  type UninstallResult,
   installExtension,
   statusExtension,
   uninstallExtension,
 } from "./installer.ts";
 
+export interface CliIO {
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+}
+
 interface ParsedFlags {
-  dir?: string;
-  mem?: string;
-  home?: string;
-  port?: number;
-  spoolOnly?: boolean;
-  sessionStartInjection?: boolean;
-  sessionStartMaxChars?: number;
-  sessionStartMaxItems?: number;
-  sessionStartTimeoutMs?: number;
-  json?: boolean;
+  options: ExtensionTargetOptions;
+  json: boolean;
   help: boolean;
   version: boolean;
+  seen: Set<string>;
 }
+
+const VALUE_FLAGS = new Set([
+  "--dir",
+  "--mem",
+  "--home",
+  "--port",
+  "--session-start-max-chars",
+  "--session-start-max-items",
+  "--session-start-timeout-ms",
+]);
 
 function usageText(): string {
   return [
@@ -73,116 +86,178 @@ function parsePositiveInt(raw: string, flagName: string): number {
   return parsed;
 }
 
+function parsePort(raw: string): number {
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+    throw new InstallerError(`invalid --port ${raw}; expected integer 1..65535`);
+  }
+  return parsed;
+}
+
 function parseFlags(args: string[]): ParsedFlags {
-  const flags: ParsedFlags = {
-    help: false,
-    version: false,
-  };
+  const options: ExtensionTargetOptions = {};
+  const seen = new Set<string>();
+  let json = false;
+  let help = false;
+  let version = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "-h" || arg === "--help") {
-      flags.help = true;
+      help = true;
       continue;
     }
     if (arg === "-v" || arg === "--version") {
-      flags.version = true;
+      version = true;
       continue;
     }
     if (arg === "--spool-only") {
-      flags.spoolOnly = true;
+      options.spoolOnly = true;
+      seen.add(arg);
       continue;
     }
-    if (arg === "--session-start-injection") {
-      flags.sessionStartInjection = true;
-      continue;
-    }
-    if (arg === "--no-session-start-injection") {
-      flags.sessionStartInjection = false;
+    if (arg === "--session-start-injection" || arg === "--no-session-start-injection") {
+      options.sessionStartInjection = arg === "--session-start-injection";
+      seen.add(arg);
       continue;
     }
     if (arg === "--json") {
-      flags.json = true;
+      json = true;
+      seen.add(arg);
       continue;
     }
-    if (
-      arg === "--dir" ||
-      arg === "--mem" ||
-      arg === "--home" ||
-      arg === "--port" ||
-      arg === "--session-start-max-chars" ||
-      arg === "--session-start-max-items" ||
-      arg === "--session-start-timeout-ms"
-    ) {
-      const value = args[i + 1];
-      if (value === undefined || value.startsWith("-")) {
-        throw new InstallerError(`${arg} requires a value`);
+
+    const eqIdx = arg.indexOf("=");
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    if (!VALUE_FLAGS.has(flag)) {
+      throw new InstallerError(`unknown argument: ${arg}`);
+    }
+
+    let value: string;
+    if (eqIdx !== -1) {
+      value = arg.slice(eqIdx + 1);
+    } else {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("-")) {
+        throw new InstallerError(`${flag} requires a value`);
       }
+      value = next;
       i += 1;
-      if (arg === "--dir") flags.dir = value;
-      else if (arg === "--mem") flags.mem = value;
-      else if (arg === "--home") flags.home = value;
-      else if (arg === "--port") {
-        const parsed = Number(value);
-        if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
-          throw new InstallerError(`invalid --port ${value}; expected integer 1..65535`);
-        }
-        flags.port = parsed;
-      } else if (arg === "--session-start-max-chars") {
-        flags.sessionStartMaxChars = parsePositiveInt(value, arg);
-      } else if (arg === "--session-start-max-items") {
-        flags.sessionStartMaxItems = parsePositiveInt(value, arg);
-      } else if (arg === "--session-start-timeout-ms") {
-        flags.sessionStartTimeoutMs = parsePositiveInt(value, arg);
-      }
-      continue;
     }
-    if (arg.startsWith("--dir=")) {
-      flags.dir = arg.slice("--dir=".length);
-      continue;
+
+    seen.add(flag);
+    switch (flag) {
+      case "--dir":
+        options.dir = value;
+        break;
+      case "--mem":
+        options.mem = value;
+        break;
+      case "--home":
+        options.home = value;
+        break;
+      case "--port":
+        options.port = parsePort(value);
+        break;
+      case "--session-start-max-chars":
+        options.sessionStartMaxChars = parsePositiveInt(value, flag);
+        break;
+      case "--session-start-max-items":
+        options.sessionStartMaxItems = parsePositiveInt(value, flag);
+        break;
+      case "--session-start-timeout-ms":
+        options.sessionStartTimeoutMs = parsePositiveInt(value, flag);
+        break;
     }
-    if (arg.startsWith("--mem=")) {
-      flags.mem = arg.slice("--mem=".length);
-      continue;
-    }
-    if (arg.startsWith("--home=")) {
-      flags.home = arg.slice("--home=".length);
-      continue;
-    }
-    if (arg.startsWith("--port=")) {
-      const raw = arg.slice("--port=".length);
-      const parsed = Number(raw);
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
-        throw new InstallerError(`invalid --port ${raw}; expected integer 1..65535`);
-      }
-      flags.port = parsed;
-      continue;
-    }
-    if (arg.startsWith("--session-start-max-chars=")) {
-      flags.sessionStartMaxChars = parsePositiveInt(
-        arg.slice("--session-start-max-chars=".length),
-        "--session-start-max-chars",
-      );
-      continue;
-    }
-    if (arg.startsWith("--session-start-max-items=")) {
-      flags.sessionStartMaxItems = parsePositiveInt(
-        arg.slice("--session-start-max-items=".length),
-        "--session-start-max-items",
-      );
-      continue;
-    }
-    if (arg.startsWith("--session-start-timeout-ms=")) {
-      flags.sessionStartTimeoutMs = parsePositiveInt(
-        arg.slice("--session-start-timeout-ms=".length),
-        "--session-start-timeout-ms",
-      );
-      continue;
-    }
-    throw new InstallerError(`unknown argument: ${arg}`);
   }
 
-  return flags;
+  return { options, json, help, version, seen };
+}
+
+function formatSessionStartSummary(status: SessionStartStatus): string {
+  return `sessionStartInjection: ${status.enabled ? "enabled" : "disabled"} (maxChars=${status.maxChars}, maxItems=${status.maxItems}, timeoutMs=${status.timeoutMs})`;
+}
+
+function formatOthersLine(count: number): string | null {
+  if (count === 0) return null;
+  const noun = count === 1 ? "other extension" : "other extensions";
+  const verb = count === 1 ? "was" : "were";
+  return `${count} ${noun} ${verb} left alone`;
+}
+
+function renderInstallResult(result: InstallResult, io: CliIO): void {
+  const headline =
+    result.action === "unchanged"
+      ? `already installed in ${result.target}; nothing to change`
+      : `${result.action} ${OWNER_MARKER} extension in ${result.target}`;
+  io.stdout(headline);
+  io.stdout(`runs: ${result.command}`);
+  io.stdout(formatSessionStartSummary(result.sessionStart));
+  const others = formatOthersLine(result.otherExtensionsCount);
+  if (others) io.stdout(others);
+  for (const warning of result.warnings) {
+    io.stderr(`corvus: warning: ${warning}`);
+  }
+  if (result.action !== "unchanged") {
+    io.stdout("Start a new omp session to pick up the change.");
+  }
+}
+
+function renderStatusResult(result: StatusResult, asJson: boolean, io: CliIO): void {
+  if (asJson) {
+    const jsonPayload = {
+      ok: result.ok,
+      installed: result.installed,
+      target: result.target,
+      version: result.version,
+      files: result.files,
+      command: result.command,
+      sessionStartInjection: result.sessionStartInjection,
+      sessionStart: result.sessionStart,
+      siblingConflict: result.siblingConflict,
+      warnings: result.warnings,
+    };
+    io.stdout(JSON.stringify(jsonPayload, null, 2));
+    return;
+  }
+
+  if (!result.installed) {
+    io.stdout(`${result.target} (${result.invalidReason ?? "not installed"})`);
+    for (const warning of result.warnings) {
+      io.stdout(`warning: ${warning}`);
+    }
+    return;
+  }
+
+  io.stdout(`${result.target} (${OWNER_MARKER} v${result.version})`);
+  const width = Math.max(...Object.keys(result.files).map((k) => k.length));
+  for (const [name, state] of Object.entries(result.files)) {
+    io.stdout(`  ${name.padEnd(width)}  ${state}`);
+  }
+  if (result.command) {
+    io.stdout(`runs: ${result.command}`);
+  }
+  if (result.sessionStart) {
+    io.stdout(formatSessionStartSummary(result.sessionStart));
+  }
+  const others = formatOthersLine(result.otherExtensionsCount);
+  if (others) io.stdout(others);
+  for (const warning of result.warnings) {
+    io.stdout(`warning: ${warning}`);
+  }
+}
+
+function renderUninstallResult(result: UninstallResult, io: CliIO): void {
+  if (!result.removed) {
+    io.stdout(`${result.target} is not installed; nothing to change`);
+    const others = formatOthersLine(result.otherExtensionsCount);
+    if (others) io.stdout(others);
+    return;
+  }
+  io.stdout(`removed ${OWNER_MARKER} extension from ${result.target}`);
+  const others = formatOthersLine(result.otherExtensionsCount);
+  if (others) io.stdout(others);
+  io.stdout("Start a new omp session to pick up the change.");
 }
 
 export function runCli(
@@ -228,58 +303,26 @@ export function runCli(
   try {
     switch (command) {
       case "install": {
-        if (flags.json !== undefined) {
+        if (flags.json) {
           throw new InstallerError("--json is supported only with status");
         }
-        installExtension(
-          {
-            dir: flags.dir,
-            mem: flags.mem,
-            home: flags.home,
-            port: flags.port,
-            spoolOnly: flags.spoolOnly,
-            sessionStartInjection: flags.sessionStartInjection,
-            sessionStartMaxChars: flags.sessionStartMaxChars,
-            sessionStartMaxItems: flags.sessionStartMaxItems,
-            sessionStartTimeoutMs: flags.sessionStartTimeoutMs,
-          },
-          io,
-        );
+        const result = installExtension(flags.options);
+        renderInstallResult(result, io);
         return 0;
       }
       case "status": {
-        const result = statusExtension(
-          {
-            dir: flags.dir,
-            mem: flags.mem,
-            home: flags.home,
-            port: flags.port,
-            spoolOnly: flags.spoolOnly,
-            sessionStartInjection: flags.sessionStartInjection,
-            sessionStartMaxChars: flags.sessionStartMaxChars,
-            sessionStartMaxItems: flags.sessionStartMaxItems,
-            sessionStartTimeoutMs: flags.sessionStartTimeoutMs,
-            json: flags.json,
-          },
-          io,
-        );
+        const result = statusExtension(flags.options);
+        renderStatusResult(result, flags.json, io);
         return result.ok ? 0 : 1;
       }
       case "uninstall": {
-        if (
-          flags.mem !== undefined ||
-          flags.home !== undefined ||
-          flags.port !== undefined ||
-          flags.spoolOnly !== undefined ||
-          flags.sessionStartInjection !== undefined ||
-          flags.sessionStartMaxChars !== undefined ||
-          flags.sessionStartMaxItems !== undefined ||
-          flags.sessionStartTimeoutMs !== undefined ||
-          flags.json !== undefined
-        ) {
-          throw new InstallerError("uninstall accepts only --dir");
+        for (const flag of flags.seen) {
+          if (flag !== "--dir") {
+            throw new InstallerError("uninstall accepts only --dir");
+          }
         }
-        uninstallExtension({ dir: flags.dir }, io);
+        const result = uninstallExtension({ dir: flags.options.dir });
+        renderUninstallResult(result, io);
         return 0;
       }
       default:
