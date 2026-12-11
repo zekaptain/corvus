@@ -7,22 +7,27 @@
  * and one session-start memory injector.
  */
 
-import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BridgeClient, DEFAULT_TOOL_TIMEOUT_MS } from "./bridge.ts";
+import { BridgeClient } from "./bridge.ts";
 import {
   type OmpCommandDefinition,
   type OmpCommandMessage,
   registerCorvusCommands,
 } from "./commands.ts";
+import {
+  DEFAULT_TOOL_TIMEOUT_MS,
+  type ExtensionConfig,
+  loadExtensionConfig,
+  toSessionStartConfig,
+} from "./config.ts";
 import { OmpMapper } from "./mapper.ts";
 import type { OmpContext, OmpHookPayload } from "./mapper.ts";
-import { DEFAULT_SESSION_START_CONFIG, SessionStartInjector } from "./session-start.ts";
-import type { SessionStartConfig } from "./session-start.ts";
-import { RecordSink } from "./sink.ts";
-import type { FailureReporter, SinkConfig } from "./sink.ts";
+import { SessionStartInjector } from "./session-start.ts";
+import { type FailureReporter, RecordSink } from "./sink.ts";
 import { type OmpToolDefinition, registerMemoryTools } from "./tools.ts";
+
+export { type ExtensionConfig, loadExtensionConfig };
 
 export interface OmpExtensionAPI {
   on: (event: string, handler: (payload: OmpHookPayload, ctx: OmpContext) => unknown) => void;
@@ -51,30 +56,6 @@ export const HOOK_EVENTS = [
   "session_shutdown",
 ] as const;
 
-interface StoredConfig {
-  mem?: unknown;
-  home?: unknown;
-  port?: unknown;
-  spool_only?: unknown;
-  spoolOnly?: unknown;
-  toolTimeoutMs?: unknown;
-  tool_timeout_ms?: unknown;
-  sessionStartInjection?: unknown;
-  sessionStartMaxChars?: unknown;
-  sessionStartMaxItems?: unknown;
-  sessionStartTimeoutMs?: unknown;
-}
-
-export interface ExtensionConfig extends SinkConfig {
-  toolTimeoutMs?: number;
-  sessionStartInjection?: boolean;
-  sessionStartMaxChars?: number;
-  sessionStartMaxItems?: number;
-  sessionStartTimeoutMs?: number;
-}
-
-export type LoadedExtensionConfig = ExtensionConfig;
-
 export interface ExtensionOptions {
   configPath?: string;
   config?: ExtensionConfig;
@@ -86,112 +67,6 @@ function defaultConfigPath(): string {
   return join(dirname(fileURLToPath(import.meta.url)), "config.json");
 }
 
-function parsePositiveTimeout(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-    return raw;
-  }
-  if (typeof raw === "string" && raw.trim()) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed;
-    }
-  }
-  return undefined;
-}
-
-function positiveIntOrDefault(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-function envExtensionConfig(): ExtensionConfig {
-  const portRaw = process.env.AGENT_MEMORY_PORT;
-  const portParsed = portRaw ? Number(portRaw) : undefined;
-  const toolTimeoutMs = parsePositiveTimeout(process.env.CORVUS_TOOL_TIMEOUT_MS);
-  return {
-    mem: process.env.AGENT_MEMORY_MEM || "mem",
-    home: process.env.AGENT_MEMORY_HOME || undefined,
-    port:
-      portParsed !== undefined && Number.isInteger(portParsed) && portParsed > 0
-        ? portParsed
-        : undefined,
-    spoolOnly: process.env.AGENT_MEMORY_SPOOL_ONLY === "1",
-    ...(toolTimeoutMs !== undefined ? { toolTimeoutMs } : {}),
-    sessionStartInjection: DEFAULT_SESSION_START_CONFIG.enabled,
-    sessionStartMaxChars: DEFAULT_SESSION_START_CONFIG.maxChars,
-    sessionStartMaxItems: DEFAULT_SESSION_START_CONFIG.maxItems,
-    sessionStartTimeoutMs: DEFAULT_SESSION_START_CONFIG.timeoutMs,
-  };
-}
-
-export function loadExtensionConfig(configPath: string): {
-  config?: ExtensionConfig;
-  error?: string;
-} {
-  let raw: string;
-  try {
-    raw = readFileSync(configPath, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { config: envExtensionConfig() };
-    }
-    return { error: `could not read ${configPath} (${err instanceof Error ? err.message : err})` };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    return {
-      error: `invalid JSON in ${configPath} (${err instanceof Error ? err.message : err})`,
-    };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { error: `${configPath} must hold a JSON object` };
-  }
-  const stored = parsed as StoredConfig;
-  const mem = typeof stored.mem === "string" && stored.mem.trim() ? stored.mem : undefined;
-  if (!mem) {
-    return { error: `${configPath} is missing a valid "mem" path` };
-  }
-  const home = typeof stored.home === "string" && stored.home.trim() ? stored.home : undefined;
-  const port =
-    typeof stored.port === "number" && Number.isInteger(stored.port) && stored.port > 0
-      ? stored.port
-      : undefined;
-  const toolTimeoutMs =
-    parsePositiveTimeout(stored.toolTimeoutMs) ??
-    parsePositiveTimeout(stored.tool_timeout_ms) ??
-    parsePositiveTimeout(process.env.CORVUS_TOOL_TIMEOUT_MS);
-  return {
-    config: {
-      mem,
-      home,
-      port,
-      spoolOnly: stored.spool_only === true || stored.spoolOnly === true,
-      ...(toolTimeoutMs !== undefined ? { toolTimeoutMs } : {}),
-      sessionStartInjection:
-        typeof stored.sessionStartInjection === "boolean"
-          ? stored.sessionStartInjection
-          : DEFAULT_SESSION_START_CONFIG.enabled,
-      sessionStartMaxChars: positiveIntOrDefault(
-        stored.sessionStartMaxChars,
-        DEFAULT_SESSION_START_CONFIG.maxChars,
-      ),
-      sessionStartMaxItems: positiveIntOrDefault(
-        stored.sessionStartMaxItems,
-        DEFAULT_SESSION_START_CONFIG.maxItems,
-      ),
-      sessionStartTimeoutMs: positiveIntOrDefault(
-        stored.sessionStartTimeoutMs,
-        DEFAULT_SESSION_START_CONFIG.timeoutMs,
-      ),
-    },
-  };
-}
-
-export function loadSinkConfig(configPath: string): { config?: ExtensionConfig; error?: string } {
-  return loadExtensionConfig(configPath);
-}
-
 export interface CaptureRuntime {
   attach: (pi: OmpExtensionAPI) => void;
   closeNow: () => void;
@@ -199,24 +74,6 @@ export interface CaptureRuntime {
   readonly sink: RecordSink | null;
   readonly bridge: BridgeClient | null;
   readonly injector: SessionStartInjector | null;
-}
-
-function toSessionStartConfig(config: ExtensionConfig): SessionStartConfig {
-  return {
-    enabled: config.sessionStartInjection ?? DEFAULT_SESSION_START_CONFIG.enabled,
-    maxChars: positiveIntOrDefault(
-      config.sessionStartMaxChars,
-      DEFAULT_SESSION_START_CONFIG.maxChars,
-    ),
-    maxItems: positiveIntOrDefault(
-      config.sessionStartMaxItems,
-      DEFAULT_SESSION_START_CONFIG.maxItems,
-    ),
-    timeoutMs: positiveIntOrDefault(
-      config.sessionStartTimeoutMs,
-      DEFAULT_SESSION_START_CONFIG.timeoutMs,
-    ),
-  };
 }
 
 export function createRuntime(

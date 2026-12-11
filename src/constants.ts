@@ -14,6 +14,7 @@ export const EXTENSION_SOURCE_FILES = [
   "index.ts",
   "mapper.ts",
   "sink.ts",
+  "config.ts",
   "bridge.ts",
   "tools.ts",
   "session-start.ts",
@@ -27,8 +28,10 @@ export const MANAGED_FILES = [
   MANIFEST_FILE_NAME,
 ] as const;
 
-export const DEFAULT_SESSION_START_INJECTION = false;
-export const DEFAULT_SESSION_START_MAX_CHARS = 2400;
-export const DEFAULT_SESSION_START_MAX_ITEMS = 12;
-export const DEFAULT_SESSION_START_TIMEOUT_MS = 1500;
-export const DEFAULT_TOOL_TIMEOUT_MS = 15_000;
+export {
+  DEFAULT_SESSION_START_INJECTION,
+  DEFAULT_SESSION_START_MAX_CHARS,
+  DEFAULT_SESSION_START_MAX_ITEMS,
+  DEFAULT_SESSION_START_TIMEOUT_MS,
+  DEFAULT_TOOL_TIMEOUT_MS,
+} from "./extension/config.ts";
