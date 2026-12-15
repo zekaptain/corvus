@@ -11,9 +11,13 @@ import {
   createRuntime,
 } from "../src/extension/index.ts";
 import type { OmpContext, OmpHookPayload, OmpSessionEntry } from "../src/extension/omp.ts";
-import { CORVUS_MEMORY_CUSTOM_TYPE, SessionStartInjector } from "../src/extension/session-start.ts";
+import {
+  CORVUS_MEMORY_CUSTOM_TYPE,
+  CORVUS_MEMORY_RULES,
+  SessionStartInjector,
+} from "../src/extension/session-start.ts";
 import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
-import { InMemoryBridge } from "./helpers/in-memory-bridge.ts";
+import { InMemoryBridge, type InMemoryBridgeResponder } from "./helpers/in-memory-bridge.ts";
 
 function makeSessionManager(
   sessionId: string,
@@ -36,36 +40,63 @@ function makeCtx(
   };
 }
 
-function makeBeforeAgentStartPayload(prompt = "Hello"): OmpHookPayload & {
+function makeBeforeAgentStartPayload(
+  prompt = "Hello",
+  reason = "prompt",
+): OmpHookPayload & {
   prompt: string;
   systemPrompt: string[];
 } {
   return {
     type: "before_agent_start",
-    reason: "prompt",
+    reason,
     prompt,
-    systemPrompt: ["segment-1", "segment-2", "segment-3", "segment-4", "segment-5"],
+    systemPrompt: ["segment-1", "segment-2", "segment-3"],
   } as OmpHookPayload & { prompt: string; systemPrompt: string[] };
 }
 
+const MEM_UUID_1 = "019d4e5a-1b2c-7def-89ab-0001aaaa1111";
+const MEM_UUID_2 = "019d4e5a-1b2c-7def-89ab-0002bbbb2222";
+const MEM_UUID_3 = "019d4e5a-1b2c-7def-89ab-0003cccc3333";
+
 const DEFAULT_MEMORIES_TEXT = [
   "# Active memories",
-  "- [mem-aaa-111] (corvus/decision) Always keep capture hooks strictly synchronous",
-  "- [mem-bbb-222] (global/preference) Prefer concise NDJSON bridge envelopes",
+  `- [${MEM_UUID_1}] (corvus/decision) Always keep capture hooks strictly synchronous`,
+  `- [${MEM_UUID_2}] (global/preference) Prefer concise NDJSON bridge envelopes`,
 ].join("\n");
 
 const DEFAULT_RETRIEVAL_ID = "11111111-2222-4333-8444-555555555555";
 
 function makeOkContextBridge(
   opts: {
-    retrievalId?: string;
+    retrievalId?: string | null;
     memoriesText?: string;
+    items?: Array<Record<string, unknown>>;
     shownCount?: number;
     notShownCount?: number;
+    promptHandler?: InMemoryBridgeResponder;
   } = {},
 ): InMemoryBridge {
-  const retrievalId = opts.retrievalId ?? DEFAULT_RETRIEVAL_ID;
+  const retrievalId = opts.retrievalId === undefined ? DEFAULT_RETRIEVAL_ID : opts.retrievalId;
   const memoriesText = opts.memoriesText ?? DEFAULT_MEMORIES_TEXT;
+  const items =
+    opts.items ??
+    (memoriesText.trim()
+      ? [
+          {
+            memory_id: MEM_UUID_1,
+            scope: "corvus",
+            type: "decision",
+            content: "Always keep capture hooks strictly synchronous",
+          },
+          {
+            memory_id: MEM_UUID_2,
+            scope: "global",
+            type: "preference",
+            content: "Prefer concise NDJSON bridge envelopes",
+          },
+        ]
+      : []);
   return new InMemoryBridge({
     handlers: {
       session_context: ({ args }) => ({
@@ -76,27 +107,21 @@ function makeOkContextBridge(
           request_event_id: "evt-1",
           strategy: "session_start_v1",
           text: memoriesText,
-          items: [
-            { memory_id: "mem-aaa-111", scope: "corvus", type: "decision" },
-            { memory_id: "mem-bbb-222", scope: "global", type: "preference" },
-          ],
-          shown_count: opts.shownCount ?? 2,
+          items,
+          shown_count: opts.shownCount ?? items.length,
           not_shown_count: opts.notShownCount ?? 0,
           char_count: memoriesText.length,
           max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
         },
       }),
+      ...(opts.promptHandler ? { prompt_context: opts.promptHandler } : {}),
     },
   });
 }
 
-function expectedCitationFooter(retrievalId: string): string {
-  return `\n\n[retrieval_id: ${retrievalId} — cite relied-upon memory IDs with cite]`;
-}
-
 function assertInjectedMessage(
   result: unknown,
-  expectedSubstring = "mem-aaa-111",
+  expectedSubstring = "[mem:aaaa1111]",
 ): {
   customType: string;
   content: string;
@@ -117,20 +142,23 @@ function assertInjectedMessage(
   assert.equal(msg.attribution, "agent");
   assert.ok(
     msg.content.includes(expectedSubstring),
-    `expected content to include ${expectedSubstring}`,
+    `expected content to include ${expectedSubstring}, got:\n${msg.content}`,
   );
   return msg;
 }
 
-describe("Session-start injection via before_agent_start (MEM-39)", () => {
+describe("Session-start injection and gated per-turn auto-recall", () => {
   let tmpDir: string;
-  let savedEnv: string | undefined;
+  let savedSessionEnv: string | undefined;
+  let savedPerTurnEnv: string | undefined;
   let runtimes: CaptureRuntime[];
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "corvus-inject-test-"));
-    savedEnv = process.env.CORVUS_SESSION_START_INJECTION;
+    savedSessionEnv = process.env.CORVUS_SESSION_START_INJECTION;
+    savedPerTurnEnv = process.env.CORVUS_PER_TURN_RECALL;
     Reflect.deleteProperty(process.env, "CORVUS_SESSION_START_INJECTION");
+    Reflect.deleteProperty(process.env, "CORVUS_PER_TURN_RECALL");
     runtimes = [];
   });
 
@@ -138,10 +166,15 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     for (const rt of runtimes) {
       rt.closeNow();
     }
-    if (savedEnv === undefined) {
+    if (savedSessionEnv === undefined) {
       Reflect.deleteProperty(process.env, "CORVUS_SESSION_START_INJECTION");
     } else {
-      process.env.CORVUS_SESSION_START_INJECTION = savedEnv;
+      process.env.CORVUS_SESSION_START_INJECTION = savedSessionEnv;
+    }
+    if (savedPerTurnEnv === undefined) {
+      Reflect.deleteProperty(process.env, "CORVUS_PER_TURN_RECALL");
+    } else {
+      process.env.CORVUS_PER_TURN_RECALL = savedPerTurnEnv;
     }
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -161,7 +194,7 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
 
     const { pi } = setupRuntime({ configPath: cfgPath, bridge, report: () => undefined });
     const sm = makeSessionManager("sid-default-off");
-    const payload = makeBeforeAgentStartPayload();
+    const payload = makeBeforeAgentStartPayload("A detailed prompt longer than sixteen characters");
     const originalSysPrompt = [...payload.systemPrompt];
     const results = await pi.emitAsync("before_agent_start", payload, makeCtx(sm));
 
@@ -208,7 +241,7 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     assert.equal(bridge2.calls.length, 0);
   });
 
-  it("injects once on turn 1 with project and citation footer, then skips turn 2", async () => {
+  it("injects # Corvus Memory rules + 8-char memory IDs once on turn 1, populates CitationTracker, and skips turn 2", async () => {
     const retrievalId = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const bridge = makeOkContextBridge({ retrievalId });
     const cfgPath = join(tmpDir, "config.json");
@@ -226,13 +259,14 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     );
 
     const warnings: string[] = [];
-    const { pi } = setupRuntime({
+    const { runtime, pi } = setupRuntime({
       configPath: cfgPath,
       bridge,
       report: (m) => warnings.push(m),
     });
 
-    const sm = makeSessionManager("01a21959-5fc8-7591-89c4-66c0a6c50461");
+    const sid = "01a21959-5fc8-7591-89c4-66c0a6c50461";
+    const sm = makeSessionManager(sid);
     const ctx = makeCtx(sm, { cwd: "/tmp/my-repo" });
     const payload1 = makeBeforeAgentStartPayload("First prompt");
     const originalSys = [...payload1.systemPrompt];
@@ -240,30 +274,38 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     // Turn 1
     const res1 = await pi.emitAsync("before_agent_start", payload1, ctx);
     assert.equal(res1.length, 1);
-    const msg = assertInjectedMessage(res1[0], "mem-aaa-111");
+    const msg = assertInjectedMessage(res1[0], "# Corvus Memory");
     assert.deepEqual(payload1.systemPrompt, originalSys);
     assert.ok(msg.content.length <= 2400);
-    assert.match(msg.content, /mem-bbb-222/);
-    assert.match(msg.content, new RegExp(retrievalId));
+    assert.ok(msg.content.includes("[mem:aaaa1111]"));
+    assert.ok(msg.content.includes("[mem:bbbb2222]"));
+    assert.equal(msg.content.includes("[retrieval_id:"), false);
 
-    // Verify bridge session ref (including project) and reserved footer budget
+    // CitationTracker knows the shown 8-char IDs and retrieval_id
+    assert.deepEqual(runtime.citations.resolveTag(sid, "mem", "aaaa1111"), {
+      kind: "mem",
+      fullId: MEM_UUID_1,
+      retrievalId,
+    });
+
+    // Verify bridge session ref and reserved rules budget
     assert.equal(bridge.calls.length, 1);
     assert.equal(bridge.calls[0].op, "session_context");
     assert.deepEqual(bridge.calls[0].session, {
-      harnessSessionId: "01a21959-5fc8-7591-89c4-66c0a6c50461",
+      harnessSessionId: sid,
       cwd: "/tmp/my-repo",
       project: "my-repo",
     });
     assert.deepEqual(bridge.calls[0].args, {
-      max_chars: 2400 - expectedCitationFooter(retrievalId).length,
+      max_chars: 2400 - (CORVUS_MEMORY_RULES.length + 2),
       max_items: 10,
     });
     assert.deepEqual(bridge.calls[0].options, { timeoutMs: 1200 });
 
-    // Turn 2 in same session: returns undefined without calling bridge again
+    // Turn 2 in same session (per-turn recall disabled): skips bridge
     const res2 = await pi.emitAsync(
       "before_agent_start",
-      makeBeforeAgentStartPayload("Second"),
+      makeBeforeAgentStartPayload("Second prompt longer than sixteen chars"),
       ctx,
     );
     assert.deepEqual(res2, [undefined]);
@@ -273,61 +315,83 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     pi.emitSync("session_shutdown", {}, ctx);
   });
 
-  it("enforces configuredMaxChars across oversized, tiny-budget, exact-fit, and null retrieval_id cases", async () => {
-    const retrievalId = "11111111-2222-4333-8444-555555555555";
+  it("enforces configuredMaxChars across rules-budget, oversized, and tiny-budget cases", async () => {
+    const oversizedItems = [
+      { memory_id: MEM_UUID_1, scope: "corvus", type: "fact", content: "A".repeat(80) },
+      { memory_id: MEM_UUID_2, scope: "corvus", type: "fact", content: "B".repeat(80) },
+      { memory_id: MEM_UUID_3, scope: "corvus", type: "fact", content: "C".repeat(80) },
+    ];
     const oversizedText = [
       "# Active memories",
-      `- [mem-1] (corvus/fact) ${"A".repeat(80)}`,
-      `- [mem-2] (corvus/fact) ${"B".repeat(80)}`,
-      `- [mem-3] (corvus/fact) ${"C".repeat(80)}`,
-      `- [mem-4] (corvus/fact) ${"D".repeat(80)}`,
+      `- [${MEM_UUID_1}] (corvus/fact) ${"A".repeat(80)}`,
+      `- [${MEM_UUID_2}] (corvus/fact) ${"B".repeat(80)}`,
+      `- [${MEM_UUID_3}] (corvus/fact) ${"C".repeat(80)}`,
     ].join("\n");
 
-    const maxChars = 220;
-    const bridgeOversized = makeOkContextBridge({
-      retrievalId,
+    // Budget large enough for rules + 1 line
+    const rulesPlusOne = CORVUS_MEMORY_RULES.length + 180;
+    const bridgeLarge = makeOkContextBridge({
       memoriesText: oversizedText,
-      shownCount: 4,
+      items: oversizedItems,
+      shownCount: 3,
     });
-    const { pi: piOversized } = setupRuntime({
+    const { pi: piLarge } = setupRuntime({
       config: {
         mem: "mem",
         sessionStartInjection: true,
-        sessionStartMaxChars: maxChars,
-        sessionStartMaxItems: 12,
-        sessionStartTimeoutMs: 1500,
+        sessionStartMaxChars: rulesPlusOne,
       },
-      bridge: bridgeOversized,
+      bridge: bridgeLarge,
       report: () => undefined,
     });
-
-    const res = await piOversized.emitAsync(
+    const resLarge = await piLarge.emitAsync(
       "before_agent_start",
       makeBeforeAgentStartPayload(),
-      makeCtx(makeSessionManager("sid-budget")),
+      makeCtx(makeSessionManager("sid-budget-rules")),
     );
-    const overMsg = assertInjectedMessage(res[0], "mem-1");
-    assert.ok(overMsg.content.length <= maxChars);
-    assert.match(overMsg.content, new RegExp(retrievalId));
-    assert.equal(
-      bridgeOversized.calls[0].args.max_chars,
-      maxChars - expectedCitationFooter(retrievalId).length,
-    );
+    const largeMsg = assertInjectedMessage(resLarge[0], "# Corvus Memory");
+    assert.ok(largeMsg.content.length <= rulesPlusOne);
+    assert.ok(largeMsg.content.includes("[mem:aaaa1111]"));
+    assert.equal(largeMsg.content.includes("[mem:bbbb2222]"), false);
 
-    // Tiny budget (maxChars = 45): footer itself cannot fit with any line, still stays <= 45
-    const tinyBlock = "# Active memories\n- [mem-1] (global/fact) Hello world";
-    const bridgeTiny = makeOkContextBridge({ retrievalId, memoriesText: tinyBlock });
+    // Compact budget (220 chars < rules + headroom): omits rules so memories still fit <= 220
+    const bridgeCompact = makeOkContextBridge({
+      memoriesText: oversizedText,
+      items: oversizedItems,
+      shownCount: 3,
+    });
+    const { pi: piCompact } = setupRuntime({
+      config: {
+        mem: "mem",
+        sessionStartInjection: true,
+        sessionStartMaxChars: 220,
+      },
+      bridge: bridgeCompact,
+      report: () => undefined,
+    });
+    const resCompact = await piCompact.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload(),
+      makeCtx(makeSessionManager("sid-budget-compact")),
+    );
+    const compactMsg = assertInjectedMessage(resCompact[0], "[mem:aaaa1111]");
+    assert.ok(compactMsg.content.length <= 220);
+    assert.equal(compactMsg.content.includes("# Corvus Memory"), false);
+    assert.equal(bridgeCompact.calls[0].args.max_chars, 220);
+
+    // Tiny budget (45 chars): hard-trims cleanly <= 45
+    const bridgeTiny = makeOkContextBridge({
+      memoriesText: "# Active memories\n- [mem-1] (global/fact) Hello world",
+      items: [{ memory_id: "mem-1", scope: "global", type: "fact", content: "Hello world" }],
+    });
     const { runtime: rtTiny, pi: piTiny } = setupRuntime({
       config: { mem: "mem", sessionStartInjection: true, sessionStartMaxChars: 45 },
       bridge: bridgeTiny,
       report: () => undefined,
     });
-
     const tinyPreview = await rtTiny.injector?.preview(makeCtx(makeSessionManager("sid-tiny")));
     assert.ok(tinyPreview && tinyPreview.kind === "ok");
     assert.ok(tinyPreview.content !== null && tinyPreview.content.length <= 45);
-    assert.equal(tinyPreview.content.includes(retrievalId), false);
-    assert.equal(bridgeTiny.calls[0].args.max_chars, 45);
 
     const tinyInjected = await piTiny.emitAsync(
       "before_agent_start",
@@ -336,64 +400,9 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     );
     const tinyMsg = assertInjectedMessage(tinyInjected[0], "# Active memories");
     assert.ok(tinyMsg.content.length <= 45);
-    assert.equal(tinyMsg.content.includes(retrievalId), false);
-
-    // Exact-fit footer boundary: text.length + footer.length === configuredMaxChars
-    const exactBlock = "# Active memories\n- [mem-1] (global/fact) Short";
-    const exactMaxChars = exactBlock.length + expectedCitationFooter(retrievalId).length;
-    const bridgeExact = makeOkContextBridge({ retrievalId, memoriesText: exactBlock });
-    const { runtime: rtExact, pi: piExact } = setupRuntime({
-      config: { mem: "mem", sessionStartInjection: true, sessionStartMaxChars: exactMaxChars },
-      bridge: bridgeExact,
-      report: () => undefined,
-    });
-
-    const exactPreview = await rtExact.injector?.preview(makeCtx(makeSessionManager("sid-exact")));
-    assert.ok(exactPreview && exactPreview.kind === "ok");
-    assert.equal(exactPreview.content, `${exactBlock}${expectedCitationFooter(retrievalId)}`);
-    assert.equal(exactPreview.content?.length, exactMaxChars);
-
-    const exactInjected = await piExact.emitAsync(
-      "before_agent_start",
-      makeBeforeAgentStartPayload(),
-      makeCtx(makeSessionManager("sid-exact")),
-    );
-    const exactMsg = assertInjectedMessage(exactInjected[0], exactBlock);
-    assert.equal(exactMsg.content, `${exactBlock}${expectedCitationFooter(retrievalId)}`);
-    assert.equal(exactMsg.content.length, exactMaxChars);
-
-    // Null retrieval_id: injects text without citation footer and still enforces maxChars
-    const bridgeNoId = new InMemoryBridge({
-      handlers: {
-        session_context: () => ({
-          ok: true,
-          result: {
-            degraded: false,
-            retrieval_id: null,
-            text: "# Active memories\n- [mem-1] (global/fact) No retrieval id",
-            shown_count: 1,
-            not_shown_count: 0,
-          },
-        }),
-      },
-    });
-    const { pi: piNoId } = setupRuntime({
-      config: { mem: "mem", sessionStartInjection: true, sessionStartMaxChars: 40 },
-      bridge: bridgeNoId,
-      report: () => undefined,
-    });
-    const noIdRes = await piNoId.emitAsync(
-      "before_agent_start",
-      makeBeforeAgentStartPayload(),
-      makeCtx(makeSessionManager("sid-null-rid")),
-    );
-    const noIdMsg = assertInjectedMessage(noIdRes[0], "# Active memories");
-    assert.ok(noIdMsg.content.length <= 40);
-    assert.equal(noIdMsg.content.includes("retrieval_id"), false);
   });
 
   it("handles resume, fork, branch, and repeated compaction epochs", async () => {
-    // 1. Resumed & forked sessions (custom_message already on active branch) -> skip without calling bridge
     for (const sid of ["sid-resumed", "sid-forked-new"]) {
       const bridge = makeOkContextBridge();
       const { runtime, pi } = setupRuntime({
@@ -416,7 +425,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
       );
     }
 
-    // 2. Branched session (branched before custom_message: absent from getBranch(), even if in getEntries()) -> injects
     const bridgeBranch = makeOkContextBridge();
     const { runtime: rtBranch, pi: piBranch } = setupRuntime({
       config: { mem: "mem", sessionStartInjection: true },
@@ -438,7 +446,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     );
     assertInjectedMessage(branchRes[0]);
 
-    // 3. Post-compaction prompt: compaction entry after earlier custom_message -> injects once per epoch
     const compSm = makeSessionManager("sid-compacted", [
       { type: "message", id: "u1", message: { role: "user", content: "turn 1" } },
       { type: "custom_message", id: "m1", customType: CORVUS_MEMORY_CUSTOM_TYPE },
@@ -461,7 +468,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     );
     assert.deepEqual(compRes2, [undefined]);
 
-    // Second compaction starts a fresh epoch and injects once again
     compSm.entries.push(
       { type: "custom_message", id: "m2", customType: CORVUS_MEMORY_CUSTOM_TYPE },
       { type: "compaction", id: "comp-epoch-2" },
@@ -487,9 +493,10 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     );
   });
 
-  it("skips turn 2 without warning when session_context returns empty text", async () => {
+  it("injects rules-only block on turn 1 when memories are empty, then skips turn 2 without warning", async () => {
     const bridge = makeOkContextBridge({
       memoriesText: "",
+      items: [],
       shownCount: 0,
       notShownCount: 0,
     });
@@ -501,15 +508,193 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     });
 
     const ctx = makeCtx(makeSessionManager("sid-empty-memories"));
-    assert.deepEqual(await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx), [
-      undefined,
-    ]);
-    assert.deepEqual(await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx), [
-      undefined,
-    ]);
+    const turn1 = await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx);
+    const msg = assertInjectedMessage(turn1[0], "# Corvus Memory");
+    assert.equal(msg.content, CORVUS_MEMORY_RULES);
 
+    assert.deepEqual(await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx), [
+      undefined,
+    ]);
     assert.equal(bridge.calls.length, 1);
     assert.deepEqual(warnings, []);
+  });
+
+  it("runs gated per-turn prompt_context recall on turn 2+, deduplicating epoch UUIDs and failing open", async () => {
+    const perTurnRetId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const bridge = makeOkContextBridge({
+      promptHandler: ({ args }) => ({
+        ok: true,
+        result: {
+          degraded: false,
+          retrieval_id: perTurnRetId,
+          strategy: "prompt_auto_v1",
+          text: "# Relevant memories\n- [mem:cccc3333] (corvus/procedure) Run bun run ci before push",
+          items: [
+            {
+              memory_id: MEM_UUID_3,
+              scope: "corvus",
+              type: "procedure",
+              content: "Run bun run ci before push",
+              injected: true,
+            },
+          ],
+          shown_count: 1,
+          not_shown_count: 0,
+          max_chars: typeof args.max_chars === "number" ? args.max_chars : 900,
+        },
+      }),
+    });
+
+    const { runtime, pi } = setupRuntime({
+      config: {
+        mem: "mem",
+        sessionStartInjection: true,
+        perTurnRecall: true,
+        perTurnRecallMaxChars: 900,
+        perTurnRecallMaxItems: 4,
+        perTurnRecallTimeoutMs: 250,
+        perTurnRecallMinScore: 0.15,
+      },
+      bridge,
+      report: () => undefined,
+    });
+
+    const sid = "sid-per-turn";
+    const sm = makeSessionManager(sid);
+    const ctx = makeCtx(sm, { cwd: "/tmp/corvus" });
+
+    // Turn 1: session_context runs and records MEM_UUID_1 & MEM_UUID_2 in shownInEpoch
+    const t1 = await pi.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload("Initial turn prompt over sixteen chars"),
+      ctx,
+    );
+    assertInjectedMessage(t1[0], "# Corvus Memory");
+    assert.equal(bridge.calls.length, 1);
+    assert.equal(bridge.calls[0].op, "session_context");
+
+    // Gated skips on turn 2+: short prompt, slash command, revive reason, and subagent context
+    assert.deepEqual(
+      await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload("short"), ctx),
+      [undefined],
+    );
+    assert.deepEqual(
+      await pi.emitAsync(
+        "before_agent_start",
+        makeBeforeAgentStartPayload("/corvus status check long command"),
+        ctx,
+      ),
+      [undefined],
+    );
+    assert.deepEqual(
+      await pi.emitAsync(
+        "before_agent_start",
+        makeBeforeAgentStartPayload("Revived long prompt over sixteen chars", "revive"),
+        ctx,
+      ),
+      [undefined],
+    );
+    assert.deepEqual(
+      await pi.emitAsync(
+        "before_agent_start",
+        makeBeforeAgentStartPayload("Subagent prompt longer than sixteen chars"),
+        makeCtx(sm, { agent: { kind: "sub", depth: 1 } }),
+      ),
+      [undefined],
+    );
+    assert.equal(bridge.calls.length, 1);
+
+    // Eligible turn 2 prompt triggers prompt_context excluding MEM_UUID_1 & MEM_UUID_2
+    const t2 = await pi.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload("How do we verify changes before pushing to main?"),
+      ctx,
+    );
+    const t2Msg = assertInjectedMessage(t2[0], "# Relevant memories");
+    assert.ok(t2Msg.content.includes("[mem:cccc3333]"));
+    assert.equal(bridge.calls.length, 2);
+    assert.equal(bridge.calls[1].op, "prompt_context");
+    assert.deepEqual(bridge.calls[1].args, {
+      query: "How do we verify changes before pushing to main?",
+      min_score: 0.15,
+      max_items: 4,
+      max_chars: 900,
+      exclude_memory_ids: [MEM_UUID_1, MEM_UUID_2],
+    });
+    assert.deepEqual(bridge.calls[1].options, { timeoutMs: 250 });
+
+    // CitationTracker resolves newly recalled 8-char ID
+    assert.deepEqual(runtime.citations.resolveTag(sid, "mem", "cccc3333"), {
+      kind: "mem",
+      fullId: MEM_UUID_3,
+      retrievalId: perTurnRetId,
+    });
+
+    // Turn 3 now excludes MEM_UUID_3 as well
+    await pi.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload("Another detailed follow-up question about CI checks"),
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[2].args.exclude_memory_ids, [MEM_UUID_1, MEM_UUID_2, MEM_UUID_3]);
+
+    // `/corvus inject off` disables per-turn recall too
+    runtime.injector?.setEnabledOverride(false);
+    assert.deepEqual(
+      await pi.emitAsync(
+        "before_agent_start",
+        makeBeforeAgentStartPayload("Question while injection override is off"),
+        ctx,
+      ),
+      [undefined],
+    );
+    assert.equal(bridge.calls.length, 3);
+  });
+
+  it("does not let a per-turn custom_message on turn 1 block session-start after /corvus inject on", async () => {
+    const bridge = makeOkContextBridge({
+      promptHandler: () => ({
+        ok: true,
+        result: {
+          degraded: false,
+          retrieval_id: "55555555-6666-4777-8888-999999999999",
+          text: "# Relevant memories\n- [mem:cccc3333] (corvus/fact) Relevant item",
+          items: [{ memory_id: MEM_UUID_3, injected: true }],
+        },
+      }),
+    });
+    const { runtime, pi } = setupRuntime({
+      config: { mem: "mem", sessionStartInjection: false, perTurnRecall: true },
+      bridge,
+      report: () => undefined,
+    });
+    const sm = makeSessionManager("sid-pt-then-ss");
+    const ctx = makeCtx(sm);
+
+    const t1 = await pi.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload("Detailed turn one query while session start is off"),
+      ctx,
+    );
+    const t1Msg = assertInjectedMessage(t1[0], "# Relevant memories");
+    sm.push({
+      type: "custom_message",
+      id: "cm-pt-1",
+      customType: CORVUS_MEMORY_CUSTOM_TYPE,
+      message: { role: "custom", content: t1Msg.content },
+    });
+
+    runtime.injector?.setEnabledOverride(true);
+    const t2 = await pi.emitAsync(
+      "before_agent_start",
+      makeBeforeAgentStartPayload("Second turn after enabling session start"),
+      ctx,
+    );
+    assertInjectedMessage(t2[0], "# Corvus Memory");
+    assert.deepEqual(
+      bridge.calls.map((c) => c.op),
+      ["prompt_context", "session_context"],
+    );
   });
 
   it("previews while disabled without mutating injection or dedupe state", async () => {
@@ -547,8 +732,8 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     assert.equal(preview1.status.enabled, false);
     assert.equal(preview1.status.source, "config");
     assert.equal(preview1.status.injectedInCurrentSession, false);
-    assert.ok(preview1.content?.includes("mem-aaa-111"));
-    assert.ok(preview1.content?.includes(retrievalId));
+    assert.ok(preview1.content?.includes("[mem:aaaa1111]"));
+    assert.ok(preview1.content?.includes("# Corvus Memory"));
 
     assert.equal(bridgeOk.calls.length, 1);
     assert.deepEqual(bridgeOk.calls[0].session, {
@@ -561,7 +746,7 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     injectorOk.setEnabledOverride(true);
     assert.equal(injectorOk.statusSnapshot("sid-preview-1", ctx).injectedInCurrentSession, false);
     const liveRes = await piOk.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx);
-    assertInjectedMessage(liveRes[0], retrievalId);
+    assertInjectedMessage(liveRes[0], "[mem:aaaa1111]");
     assert.equal(bridgeOk.calls.length, 2);
     assert.deepEqual(bridgeOk.calls[1].session, bridgeOk.calls[0].session);
     assert.equal(injectorOk.statusSnapshot("sid-preview-1", ctx).injectedInCurrentSession, true);
@@ -574,10 +759,10 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
       cwd: "/tmp/repos/corvus/",
     });
 
-    // 1. ok with whitespace-only text
     const bridgeEmpty = makeOkContextBridge({
       retrievalId,
       memoriesText: "   \n  ",
+      items: [],
       shownCount: 0,
       notShownCount: 1,
     });
@@ -594,7 +779,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     assert.equal(emptyPreview.notShownCount, 1);
     assert.equal(emptyPreview.maxChars, 600);
 
-    // 2. no_session (no bridge call)
     const missingSidBridge = makeOkContextBridge();
     const injNoSid = new SessionStartInjector(
       missingSidBridge,
@@ -605,7 +789,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     assert.equal(noSessionRes.kind, "no_session");
     assert.equal(missingSidBridge.calls.length, 0);
 
-    // 3. degraded, error, and rejected bridge.call() never trip reportOnce during preview
     const failureCases = [
       {
         bridge: new InMemoryBridge({
@@ -699,10 +882,8 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
       undefined,
     ]);
     assert.equal(bridgeTimeout.calls[0].options.timeoutMs, 80);
-    // Transport failures are already reported by BridgeClient; SessionStartInjector must not double-report
     assert.equal(uiNotified.length, 0);
 
-    // Turn 2 skips bridge call
     assert.deepEqual(await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), ctx), [
       undefined,
     ]);
@@ -775,7 +956,6 @@ describe("Session-start injection via before_agent_start (MEM-39)", () => {
     }
     assert.equal(bridge.calls.length, 0);
 
-    // Defensive host: throwing getBranch() still falls back to empty branch and injects cleanly
     const throwingCtx: OmpContext = {
       cwd: "/tmp/corvus-workspace",
       sessionManager: {

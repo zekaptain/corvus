@@ -4,9 +4,27 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
 
 ## What is included
 
-- **Session capture extension** (`src/extension/`): Maps omp 19.1.1 lifecycle, message, tool,
-  compaction, subagent, switch, fork, and branch hook events to `agent-memory` schema v1
-  capture records and streams them non-blockingly to `mem records`.
+- **Session capture extension** (`src/extension/`): Maps omp lifecycle, message, tool, compaction,
+  subagent, switch, fork, and branch hook events to `agent-memory` schema v1 capture records and
+  streams them non-blockingly to `mem records`.
+- **Consolidated 4-tool memory surface** (`src/extension/`): Registers `memory_search`,
+  `memory_inspect`, `memory_write`, and `memory_review` over `mem bridge` (approval remains
+  human-only via `mem review`).
+- **Session-start injection, gated per-turn auto-recall, and inline auto-citations**:
+  - Opt-in Session-Start Injection delivers `# Corvus Memory` rules and bounded active memories
+    with 8-char `[mem:<8-char>]` IDs once per `(sessionId, compactionEpoch)`.
+  - Opt-in gated per-turn recall (`prompt_context`) injects compact relevant memories on subsequent
+    main-session prompts (`>= 16` chars, non-slash, non-revive) while deduplicating IDs already
+    shown in the current compaction epoch.
+  - Inline `[[mem:<8-char-id>]]` and `[[ev:<8-char-id>]]` citations are hidden during streaming
+    (`registerAssistantTextRenderer`), stripped before persistence (`assistant_message`), and
+    auto-recorded via non-blocking `cite` on `turn_end` bound to the answer event.
+- **Non-blocking background auto-capture and `/corvus` commands**:
+  - Opt-in background capture dispatches `extract_turn` on main-session user messages and
+    `checkpoint_compact` on compaction (`session_before_compact` / `session.compacting`) without
+    blocking omp hooks.
+  - Registers `/corvus status`, `/corvus inject [status|on|off|preview]`,
+    `/corvus capture [status|on|off]`, and `/corvus help`.
 - **Installer CLI** (`src/cli/`): Safely installs, checks status of, and uninstalls the managed
   extension directory under omp's extensions folder (`~/.omp/agent/extensions/corvus` by default,
   or `--dir <path>`), verifying ownership and file SHA-256 hashes via `manifest.json`.
@@ -23,12 +41,16 @@ bun install
 bun run typecheck
 bun run check
 bun test
+bun run ci
 ```
 
 ## CLI usage
 
 ```sh
-bun run src/cli/index.ts install [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]
-bun run src/cli/index.ts status [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]
+bun run src/cli/index.ts install [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only] \
+  [--[no-]session-start-injection] [--session-start-max-chars N] [--session-start-max-items N] [--session-start-timeout-ms N] \
+  [--[no-]per-turn-recall] [--per-turn-recall-max-chars N] [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N] \
+  [--[no-]auto-capture]
+bun run src/cli/index.ts status [--dir PATH] [--json]
 bun run src/cli/index.ts uninstall [--dir PATH]
 ```

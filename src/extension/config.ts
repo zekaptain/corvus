@@ -18,6 +18,12 @@ export const DEFAULT_SESSION_START_INJECTION = false;
 export const DEFAULT_SESSION_START_MAX_CHARS = 2400;
 export const DEFAULT_SESSION_START_MAX_ITEMS = 12;
 export const DEFAULT_SESSION_START_TIMEOUT_MS = 1500;
+export const DEFAULT_PER_TURN_RECALL = false;
+export const DEFAULT_PER_TURN_RECALL_MAX_CHARS = 900;
+export const DEFAULT_PER_TURN_RECALL_MAX_ITEMS = 4;
+export const DEFAULT_PER_TURN_RECALL_TIMEOUT_MS = 300;
+export const DEFAULT_PER_TURN_RECALL_MIN_SCORE = 0.1;
+export const DEFAULT_AUTO_CAPTURE = false;
 
 export interface SessionStartConfig {
   enabled: boolean;
@@ -26,11 +32,35 @@ export interface SessionStartConfig {
   timeoutMs: number;
 }
 
+export interface PerTurnRecallConfig {
+  enabled: boolean;
+  maxChars: number;
+  maxItems: number;
+  timeoutMs: number;
+  minScore: number;
+}
+
+export interface AutoCaptureConfig {
+  enabled: boolean;
+}
+
 export const DEFAULT_SESSION_START_CONFIG: SessionStartConfig = {
   enabled: DEFAULT_SESSION_START_INJECTION,
   maxChars: DEFAULT_SESSION_START_MAX_CHARS,
   maxItems: DEFAULT_SESSION_START_MAX_ITEMS,
   timeoutMs: DEFAULT_SESSION_START_TIMEOUT_MS,
+};
+
+export const DEFAULT_PER_TURN_RECALL_CONFIG: PerTurnRecallConfig = {
+  enabled: DEFAULT_PER_TURN_RECALL,
+  maxChars: DEFAULT_PER_TURN_RECALL_MAX_CHARS,
+  maxItems: DEFAULT_PER_TURN_RECALL_MAX_ITEMS,
+  timeoutMs: DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
+  minScore: DEFAULT_PER_TURN_RECALL_MIN_SCORE,
+};
+
+export const DEFAULT_AUTO_CAPTURE_CONFIG: AutoCaptureConfig = {
+  enabled: DEFAULT_AUTO_CAPTURE,
 };
 
 export interface ExtensionConfig {
@@ -46,6 +76,12 @@ export interface ExtensionConfig {
   sessionStartMaxChars?: number;
   sessionStartMaxItems?: number;
   sessionStartTimeoutMs?: number;
+  perTurnRecall?: boolean;
+  perTurnRecallMaxChars?: number;
+  perTurnRecallMaxItems?: number;
+  perTurnRecallTimeoutMs?: number;
+  perTurnRecallMinScore?: number;
+  autoCapture?: boolean;
 }
 
 export interface SerializedConfigValues {
@@ -58,6 +94,11 @@ export interface SerializedConfigValues {
   sessionStartMaxChars: number;
   sessionStartMaxItems: number;
   sessionStartTimeoutMs: number;
+  perTurnRecall?: boolean;
+  perTurnRecallMaxChars?: number;
+  perTurnRecallMaxItems?: number;
+  perTurnRecallTimeoutMs?: number;
+  autoCapture?: boolean;
 }
 
 export interface InstalledConfigValues {
@@ -66,6 +107,8 @@ export interface InstalledConfigValues {
   port?: number;
   spoolOnly: boolean;
   sessionStart: SessionStartConfig;
+  perTurnRecall: PerTurnRecallConfig;
+  autoCapture: AutoCaptureConfig;
 }
 
 interface StoredConfig {
@@ -80,6 +123,12 @@ interface StoredConfig {
   sessionStartMaxChars?: unknown;
   sessionStartMaxItems?: unknown;
   sessionStartTimeoutMs?: unknown;
+  perTurnRecall?: unknown;
+  perTurnRecallMaxChars?: unknown;
+  perTurnRecallMaxItems?: unknown;
+  perTurnRecallTimeoutMs?: unknown;
+  perTurnRecallMinScore?: unknown;
+  autoCapture?: unknown;
 }
 
 export function parsePositiveTimeout(raw: unknown): number | undefined {
@@ -99,9 +148,11 @@ export function positiveIntOrDefault(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
 }
 
-export function parseSessionStartEnvOverride(
-  raw: string | undefined = process.env.CORVUS_SESSION_START_INJECTION,
-): boolean | undefined {
+export function nonNegativeNumberOrDefault(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+export function parseBooleanEnvOverride(raw: string | undefined): boolean | undefined {
   if (raw === undefined) {
     return undefined;
   }
@@ -116,6 +167,24 @@ export function parseSessionStartEnvOverride(
     return false;
   }
   return undefined;
+}
+
+export function parseSessionStartEnvOverride(
+  raw: string | undefined = process.env.CORVUS_SESSION_START_INJECTION,
+): boolean | undefined {
+  return parseBooleanEnvOverride(raw);
+}
+
+export function parsePerTurnRecallEnvOverride(
+  raw: string | undefined = process.env.CORVUS_PER_TURN_RECALL,
+): boolean | undefined {
+  return parseBooleanEnvOverride(raw);
+}
+
+export function parseAutoCaptureEnvOverride(
+  raw: string | undefined = process.env.CORVUS_AUTO_CAPTURE,
+): boolean | undefined {
+  return parseBooleanEnvOverride(raw);
 }
 
 export function toSessionStartConfig(
@@ -147,6 +216,51 @@ export function toSessionStartConfig(
   };
 }
 
+export function toPerTurnRecallConfig(
+  config: Pick<
+    ExtensionConfig,
+    | "perTurnRecall"
+    | "perTurnRecallMaxChars"
+    | "perTurnRecallMaxItems"
+    | "perTurnRecallTimeoutMs"
+    | "perTurnRecallMinScore"
+  >,
+): PerTurnRecallConfig {
+  return {
+    enabled:
+      typeof config.perTurnRecall === "boolean"
+        ? config.perTurnRecall
+        : DEFAULT_PER_TURN_RECALL_CONFIG.enabled,
+    maxChars: positiveIntOrDefault(
+      config.perTurnRecallMaxChars,
+      DEFAULT_PER_TURN_RECALL_CONFIG.maxChars,
+    ),
+    maxItems: positiveIntOrDefault(
+      config.perTurnRecallMaxItems,
+      DEFAULT_PER_TURN_RECALL_CONFIG.maxItems,
+    ),
+    timeoutMs: positiveIntOrDefault(
+      config.perTurnRecallTimeoutMs,
+      DEFAULT_PER_TURN_RECALL_CONFIG.timeoutMs,
+    ),
+    minScore: nonNegativeNumberOrDefault(
+      config.perTurnRecallMinScore,
+      DEFAULT_PER_TURN_RECALL_CONFIG.minScore,
+    ),
+  };
+}
+
+export function toAutoCaptureConfig(
+  config: Pick<ExtensionConfig, "autoCapture">,
+): AutoCaptureConfig {
+  return {
+    enabled:
+      typeof config.autoCapture === "boolean"
+        ? config.autoCapture
+        : DEFAULT_AUTO_CAPTURE_CONFIG.enabled,
+  };
+}
+
 export function envExtensionConfig(): ExtensionConfig {
   const portRaw = process.env.AGENT_MEMORY_PORT;
   const portParsed = portRaw ? Number(portRaw) : undefined;
@@ -164,6 +278,12 @@ export function envExtensionConfig(): ExtensionConfig {
     sessionStartMaxChars: DEFAULT_SESSION_START_CONFIG.maxChars,
     sessionStartMaxItems: DEFAULT_SESSION_START_CONFIG.maxItems,
     sessionStartTimeoutMs: DEFAULT_SESSION_START_CONFIG.timeoutMs,
+    perTurnRecall: DEFAULT_PER_TURN_RECALL_CONFIG.enabled,
+    perTurnRecallMaxChars: DEFAULT_PER_TURN_RECALL_CONFIG.maxChars,
+    perTurnRecallMaxItems: DEFAULT_PER_TURN_RECALL_CONFIG.maxItems,
+    perTurnRecallTimeoutMs: DEFAULT_PER_TURN_RECALL_CONFIG.timeoutMs,
+    perTurnRecallMinScore: DEFAULT_PER_TURN_RECALL_CONFIG.minScore,
+    autoCapture: DEFAULT_AUTO_CAPTURE_CONFIG.enabled,
   };
 }
 
@@ -193,6 +313,17 @@ function parseStoredFields(
       | "sessionStartTimeoutMs"
     >,
   );
+  const perTurnRecall = toPerTurnRecallConfig(
+    stored as Pick<
+      ExtensionConfig,
+      | "perTurnRecall"
+      | "perTurnRecallMaxChars"
+      | "perTurnRecallMaxItems"
+      | "perTurnRecallTimeoutMs"
+      | "perTurnRecallMinScore"
+    >,
+  );
+  const autoCapture = toAutoCaptureConfig(stored as Pick<ExtensionConfig, "autoCapture">);
   return {
     mem,
     home,
@@ -200,6 +331,8 @@ function parseStoredFields(
     spoolOnly: stored.spool_only === true || stored.spoolOnly === true,
     ...(toolTimeoutMs !== undefined ? { toolTimeoutMs } : {}),
     sessionStart,
+    perTurnRecall,
+    autoCapture,
   };
 }
 
@@ -225,6 +358,12 @@ export function parseExtensionConfigObject(
       sessionStartMaxChars: fields.sessionStart.maxChars,
       sessionStartMaxItems: fields.sessionStart.maxItems,
       sessionStartTimeoutMs: fields.sessionStart.timeoutMs,
+      perTurnRecall: fields.perTurnRecall.enabled,
+      perTurnRecallMaxChars: fields.perTurnRecall.maxChars,
+      perTurnRecallMaxItems: fields.perTurnRecall.maxItems,
+      perTurnRecallTimeoutMs: fields.perTurnRecall.timeoutMs,
+      perTurnRecallMinScore: fields.perTurnRecall.minScore,
+      autoCapture: fields.autoCapture.enabled,
     },
   };
 }
@@ -264,6 +403,8 @@ export function parseInstalledConfig(parsed: unknown): InstalledConfigValues | n
     port: fields.port,
     spoolOnly: fields.spoolOnly,
     sessionStart: fields.sessionStart,
+    perTurnRecall: fields.perTurnRecall,
+    autoCapture: fields.autoCapture,
   };
 }
 
@@ -278,6 +419,11 @@ export function serializeExtensionConfig(values: SerializedConfigValues): Buffer
     sessionStartMaxChars: values.sessionStartMaxChars,
     sessionStartMaxItems: values.sessionStartMaxItems,
     sessionStartTimeoutMs: values.sessionStartTimeoutMs,
+    perTurnRecall: values.perTurnRecall ?? DEFAULT_PER_TURN_RECALL_CONFIG.enabled,
+    perTurnRecallMaxChars: values.perTurnRecallMaxChars ?? DEFAULT_PER_TURN_RECALL_CONFIG.maxChars,
+    perTurnRecallMaxItems: values.perTurnRecallMaxItems ?? DEFAULT_PER_TURN_RECALL_CONFIG.maxItems,
+    perTurnRecallTimeoutMs: values.perTurnRecallTimeoutMs ?? DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
+    autoCapture: values.autoCapture ?? DEFAULT_AUTO_CAPTURE_CONFIG.enabled,
   };
   return Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }

@@ -4,21 +4,32 @@
  * Loaded once by omp; omp invokes the default export once per session (main and each
  * spawned subagent) inside the same process. All sessions share one mapper (state keyed
  * by session id), one `mem records` capture sink, one lazily spawned `mem bridge` client,
- * and one session-start memory injector.
+ * one citation tracker, one non-blocking auto-capture controller, and one session-start /
+ * per-turn memory injector.
  */
 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BridgeClient, type BridgePort } from "./bridge.ts";
+import { AutoCaptureController } from "./auto-capture.ts";
+import { BridgeClient, type BridgePort, type BridgeSessionRef } from "./bridge.ts";
+import { CitationTracker } from "./citations.ts";
 import { registerCorvusCommands } from "./commands.ts";
 import {
   DEFAULT_TOOL_TIMEOUT_MS,
   type ExtensionConfig,
   loadExtensionConfig,
+  toAutoCaptureConfig,
+  toPerTurnRecallConfig,
   toSessionStartConfig,
 } from "./config.ts";
 import { OmpMapper } from "./mapper.ts";
-import { type FailureReporter, type OmpExtensionAPI, OmpHost } from "./omp.ts";
+import {
+  type FailureReporter,
+  type OmpContext,
+  type OmpExtensionAPI,
+  OmpHost,
+  readSessionRef,
+} from "./omp.ts";
 import { SessionStartInjector } from "./session-start.ts";
 import { RecordSink } from "./sink.ts";
 import { registerMemoryTools } from "./tools.ts";
@@ -54,6 +65,18 @@ function defaultConfigPath(): string {
   return join(dirname(fileURLToPath(import.meta.url)), "config.json");
 }
 
+function bridgeSessionOf(ctx: OmpContext | undefined): BridgeSessionRef | null {
+  const ref = readSessionRef(ctx);
+  if (!ref.harnessSessionId) {
+    return null;
+  }
+  return {
+    harnessSessionId: ref.harnessSessionId,
+    cwd: ref.cwd,
+    project: ref.project,
+  };
+}
+
 export interface CaptureRuntime {
   attach: (pi: OmpExtensionAPI) => void;
   closeNow: () => void;
@@ -61,6 +84,8 @@ export interface CaptureRuntime {
   readonly sink: RecordSink | null;
   readonly bridge: BridgePort | null;
   readonly injector: SessionStartInjector | null;
+  readonly citations: CitationTracker;
+  readonly autoCapture: AutoCaptureController | null;
 }
 
 export function createRuntime(
@@ -82,11 +107,15 @@ export function createRuntime(
   let sink: RecordSink | null = null;
   let bridge: BridgePort | null = null;
   let injector: SessionStartInjector | null = null;
+  let autoCapture: AutoCaptureController | null = null;
+  const citations = new CitationTracker();
   const toolTimeoutMs = resolvedConfig?.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 
   if (resolvedConfig) {
     sink = new RecordSink(resolvedConfig, host.emitWarning);
     const sessionStartCfg = toSessionStartConfig(resolvedConfig);
+    const perTurnCfg = toPerTurnRecallConfig(resolvedConfig);
+    const autoCaptureCfg = toAutoCaptureConfig(resolvedConfig);
     bridge =
       options.bridge ??
       new BridgeClient(
@@ -98,7 +127,11 @@ export function createRuntime(
         },
         host.emitWarning,
       );
-    injector = new SessionStartInjector(bridge, sessionStartCfg, host.emitWarning);
+    injector = new SessionStartInjector(bridge, sessionStartCfg, host.emitWarning, {
+      perTurnRecall: perTurnCfg,
+      citations,
+    });
+    autoCapture = new AutoCaptureController(bridge, autoCaptureCfg);
   } else if (configError) {
     host.warnOnce("config", `corvus: capture disabled; ${configError}`);
   }
@@ -122,6 +155,8 @@ export function createRuntime(
     sink,
     bridge,
     injector,
+    citations,
+    autoCapture,
     closeNow: () => {
       process.off("beforeExit", onBeforeExit);
       sink?.closeNow();
@@ -136,23 +171,62 @@ export function createRuntime(
         toolTimeoutMs,
         disabledReason: configError,
         host,
+        citations,
       });
 
       registerCorvusCommands(pi, {
         sink,
         bridge,
         injector,
+        autoCapture,
         disabledReason: configError,
         host,
       });
 
-      pi.on("before_agent_start", async (_payload, ctx) => {
+      if (typeof pi.registerAssistantTextRenderer === "function") {
+        try {
+          pi.registerAssistantTextRenderer(citations.createAssistantTextRenderer());
+        } catch {
+          // Host renderer registration is optional; stripping still runs in assistant_message.
+        }
+      }
+
+      pi.on("before_agent_start", async (payload, ctx) => {
         host.rememberContext(ctx);
         if (!injector) {
           return undefined;
         }
-        return injector.handleBeforeAgentStart(ctx);
+        return injector.handleBeforeAgentStart(ctx, payload);
       });
+
+      pi.on("assistant_message", (payload, ctx) => {
+        host.rememberContext(ctx);
+        try {
+          return citations.handleAssistantMessage(payload, ctx);
+        } catch (err) {
+          host.warnOnce(
+            "hook",
+            `corvus: error handling assistant_message (${err instanceof Error ? err.message : err})`,
+          );
+          return undefined;
+        }
+      });
+
+      for (const compactEvent of ["session_before_compact", "session.compacting"] as const) {
+        pi.on(compactEvent, (payload, ctx) => {
+          host.rememberContext(ctx);
+          try {
+            autoCapture?.onCompacting(compactEvent, payload, ctx);
+          } catch (err) {
+            host.warnOnce(
+              "hook",
+              `corvus: error handling ${compactEvent} (${err instanceof Error ? err.message : err})`,
+            );
+          }
+          // Strictly synchronous and non-blocking; never cancel compaction.
+          return undefined;
+        });
+      }
 
       for (const eventName of HOOK_EVENTS) {
         pi.on(eventName, (payload, ctx) => {
@@ -162,6 +236,46 @@ export function createRuntime(
             if (sink) {
               for (const rec of records) {
                 sink.write(rec);
+              }
+            }
+
+            if (eventName === "message_end") {
+              const msg = payload?.message;
+              const session = bridgeSessionOf(ctx);
+              if (session && msg?.role === "user" && autoCapture) {
+                const userRec = records.find((r) => r.kind === "user_msg");
+                if (userRec) {
+                  autoCapture.onUserMessage(session, userRec.content, userRec.source_key, ctx);
+                }
+              } else if (session && msg?.role === "assistant") {
+                // Keep citations buffered until turn_end so answer_source_key binds to the
+                // recorded assistant_msg entry; agent_end/session_stop/session_shutdown flush as fallback.
+                citations.observeAssistantContent(session.harnessSessionId, msg.content);
+              }
+            } else if (eventName === "turn_end" && bridge) {
+              const session = bridgeSessionOf(ctx);
+              if (session) {
+                if (payload?.message?.role === "assistant") {
+                  citations.observeAssistantContent(
+                    session.harnessSessionId,
+                    payload.message.content,
+                  );
+                }
+                const assistantRec = records.find((r) => r.kind === "assistant_msg");
+                citations.flushPendingCitations(session, bridge, assistantRec?.source_key);
+              }
+            } else if (
+              (eventName === "agent_end" ||
+                eventName === "session_stop" ||
+                eventName === "session_shutdown") &&
+              bridge
+            ) {
+              const session = bridgeSessionOf(ctx);
+              if (session) {
+                citations.flushPendingCitations(session, bridge);
+                if (eventName === "session_shutdown") {
+                  citations.clearSession(session.harnessSessionId);
+                }
               }
             }
           } catch (err) {

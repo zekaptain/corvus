@@ -10,8 +10,18 @@ import corvusExtension, {
   createRuntime,
 } from "../src/extension/index.ts";
 import type { OmpContext, OmpToolDefinition, OmpToolResult } from "../src/extension/omp.ts";
+import { MEMORY_TOOL_NAMES } from "../src/extension/tools.ts";
 import { FakePi, FakeSessionManager } from "./helpers/fake-omp.ts";
 import { InMemoryBridge } from "./helpers/in-memory-bridge.ts";
+
+const EXPECTED_TOOL_ORDER = [
+  "memory_search",
+  "memory_inspect",
+  "memory_write",
+  "memory_review",
+] as const;
+
+const MEMORY_TYPES = ["fact", "preference", "decision", "procedure", "observation", "profile"];
 
 function mustTool(pi: FakePi, name: string): OmpToolDefinition {
   const tool = pi.tools.get(name);
@@ -29,7 +39,27 @@ function execTool(
   return mustTool(pi, name).execute(`tc-${name}`, params, signal, undefined, ctx);
 }
 
-describe("Native omp memory tools (MEM-40)", () => {
+function schemaProps(tool: OmpToolDefinition): Record<string, Record<string, unknown>> {
+  return tool.parameters.properties as Record<string, Record<string, unknown>>;
+}
+
+function intBounds(prop: Record<string, unknown>): [unknown, unknown, unknown] {
+  return [prop.minimum, prop.maximum, prop.default];
+}
+
+function assertDegradedPayload(
+  res: OmpToolResult,
+  expectedWithoutReason: Record<string, unknown>,
+  expectedIsError = false,
+): void {
+  assert.equal(res.isError, expectedIsError);
+  const { reason, ...rest } = res.details ?? {};
+  assert.equal(typeof reason, "string");
+  assert.ok(String(reason).length > 0);
+  assert.deepEqual(rest, expectedWithoutReason);
+}
+
+describe("Native omp memory tools (4-tool surface)", () => {
   let tempDir: string;
   let runtimes: CaptureRuntime[];
 
@@ -53,581 +83,600 @@ describe("Native omp memory tools (MEM-40)", () => {
     return { runtime, pi };
   }
 
-  it("registers all 5 tools without approve or load-time action calls", () => {
+  it("registers all 4 tools in canonical order with strict schemas and no approve", () => {
     const pi = new FakePi();
-    // Should tolerate missing config.json and must not call pi.getAllTools() or spawn mem on load.
+    // Must tolerate missing config.json and must not call pi.getAllTools() or spawn mem on load.
     corvusExtension(pi);
     assert.deepEqual(pi.actionMethodCalls, []);
-    assert.deepEqual([...pi.tools.keys()], ["recall", "remember", "cite", "review", "status"]);
+    assert.deepEqual([...MEMORY_TOOL_NAMES], [...EXPECTED_TOOL_ORDER]);
+    assert.deepEqual([...pi.tools.keys()], [...EXPECTED_TOOL_ORDER]);
 
-    const recall = mustTool(pi, "recall");
-    assert.equal(recall.parameters.type, "object");
-    assert.deepEqual(recall.parameters.required, ["query"]);
+    for (const name of EXPECTED_TOOL_ORDER) {
+      const tool = mustTool(pi, name);
+      assert.equal(tool.parameters.type, "object", `${name} must declare object parameters`);
+      assert.equal(
+        tool.parameters.additionalProperties,
+        false,
+        `${name} must disallow additionalProperties`,
+      );
+      assert.equal(tool.promptSnippet, undefined, `${name} must not set promptSnippet`);
+      assert.equal(tool.promptGuidelines, undefined, `${name} must not set promptGuidelines`);
+    }
 
-    const remember = mustTool(pi, "remember");
-    assert.deepEqual(remember.parameters.required, ["content", "type"]);
-
-    const review = mustTool(pi, "review");
-    assert.deepEqual(review.parameters.required, ["action", "memory_id", "reason"]);
-    const props = review.parameters.properties as Record<string, Record<string, unknown>>;
-    assert.deepEqual(props.action.enum, ["retire", "quarantine", "confirm", "flag_contradiction"]);
-    assert.equal((props.action.enum as string[]).includes("approve"), false);
-  });
-
-  it("applies defaults and tracks active sessionId and cwd across switches", async () => {
-    const bridge = new InMemoryBridge({
-      handlers: {
-        recall: () => ({
-          ok: true,
-          result: {
-            degraded: false,
-            retrieval_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-            request_event_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-            strategy: "text_match",
-            candidates: 1,
-            items: [{ memory_id: "cccccccc-cccc-cccc-cccc-cccccccccccc", content: "Use Bun" }],
-          },
-        }),
-        cite: () => ({
-          ok: true,
-          result: {
-            degraded: false,
-            answer_event_id: "dddddddd-dddd-dddd-dddd-dddddddddddd",
-            links: 2,
-          },
-        }),
-        remember: () => ({
-          ok: true,
-          result: {
-            memory_id: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
-            deduplicated: false,
-            queued: false,
-            status: "active",
-          },
-        }),
-        review: ({ args }) => ({
-          ok: true,
-          result: {
-            memory_id: args.memory_id,
-            action: args.action,
-            queued: false,
-            status: "retired",
-          },
-        }),
-        status: ({ session }) => ({
-          ok: true,
-          result: {
-            reachable: true,
-            agent_id: "oh-my-pi",
-            harness_session_id: session.harnessSessionId,
-            project: session.project,
-          },
-        }),
-      },
-    });
-
-    const cfgPath = join(tempDir, "config.json");
-    writeFileSync(
-      cfgPath,
-      JSON.stringify({ mem: "mem", home: "/tmp/h", port: 9555, toolTimeoutMs: 5000 }),
-    );
-
-    const warnings: string[] = [];
-    const { runtime, pi } = setupTools({
-      configPath: cfgPath,
-      bridge,
-      report: (msg) => warnings.push(msg),
-    });
-
-    const sm = new FakeSessionManager("01a21959-5fc8-7591-89c4-66c0a6c50461");
-    // Include a bogus ctx.sessionId to prove ctx.sessionManager.getSessionId() is always used.
-    const ctx1 = {
-      cwd: "/tmp/repos/corvus",
-      mode: "print",
-      hasUI: false,
-      sessionId: "wrong-direct-prop",
-      sessionManager: sm,
-    } as unknown as OmpContext;
-
-    // 1. recall without limit -> defaults to 8; test clamping on out-of-range limits.
-    const recallRes = await execTool(pi, "recall", { query: "bun runtime" }, ctx1);
-    assert.equal(recallRes.isError, false);
-    const recallParsed = JSON.parse(recallRes.content[0].text) as Record<string, unknown>;
-    assert.equal(recallParsed.retrieval_id, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-    assert.deepEqual(recallRes.details, recallParsed);
-
-    await execTool(pi, "recall", { query: "clamp high", limit: 999 }, ctx1);
-    await execTool(pi, "recall", { query: "clamp low", limit: -3 }, ctx1);
-
-    // 2. remember without confidence/importance/trust_level -> applies defaults 0.7 / 0.5 / "agent".
-    const rememberRes = await execTool(
-      pi,
-      "remember",
-      { content: "corvus uses plain JSON schema", type: "fact" },
-      ctx1,
-    );
-    assert.equal(rememberRes.isError, false);
-    assert.equal(
-      (rememberRes.details as Record<string, unknown>).memory_id,
-      "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
-    );
-
-    // 3. Switch session & cwd on the same runtime -> forwards updated sessionId & cwd.
-    sm.sessionId = "02b32060-6fd9-8602-90d5-77d1b7d61572";
-    const ctx2: OmpContext = {
-      cwd: "/tmp/repos/agent-memory",
-      mode: "print",
-      hasUI: false,
-      sessionManager: sm,
+    const expectedRequired: Record<(typeof EXPECTED_TOOL_ORDER)[number], string[] | undefined> = {
+      memory_search: undefined,
+      memory_inspect: undefined,
+      memory_write: undefined,
+      memory_review: ["action", "memory_id", "reason"],
     };
+    for (const [name, required] of Object.entries(expectedRequired)) {
+      assert.deepEqual(mustTool(pi, name).parameters.required, required, `required for ${name}`);
+    }
 
-    const citeRes = await execTool(
-      pi,
-      "cite",
-      {
-        retrieval_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-        memory_ids: ["cccccccc-cccc-cccc-cccc-cccccccccccc"],
-      },
-      ctx2,
-    );
-    assert.equal(citeRes.isError, false);
-    const citeParsed = JSON.parse(citeRes.content[0].text) as Record<string, unknown>;
-    assert.equal(citeParsed.answer_event_id, "dddddddd-dddd-dddd-dddd-dddddddddddd");
+    const search = mustTool(pi, "memory_search");
+    assert.match(search.description, /\[\[mem:<id>\]\]/);
+    assert.match(search.description, /structured lesson claims/);
+    const searchProps = schemaProps(search);
+    assert.deepEqual(intBounds(searchProps.limit), [1, 50, 8]);
+    assert.deepEqual(intBounds(searchProps.max_chars), [200, 16000, 6000]);
+    assert.deepEqual((searchProps.types.items as Record<string, unknown>).enum, MEMORY_TYPES);
 
-    const reviewRes = await execTool(
-      pi,
-      "review",
-      {
-        action: "retire",
-        memory_id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
-        reason: "superseded",
-      },
-      ctx2,
-    );
-    assert.equal(reviewRes.isError, false);
-
-    const statusRes = await execTool(pi, "status", {}, ctx2);
-    assert.equal(statusRes.isError, false);
-    assert.equal(
-      (statusRes.details as Record<string, unknown>).harness_session_id,
-      "02b32060-6fd9-8602-90d5-77d1b7d61572",
-    );
-
-    const sent = bridge.calls;
-    assert.equal(sent.length, 7);
-
-    assert.equal(sent[0].session.harnessSessionId, "01a21959-5fc8-7591-89c4-66c0a6c50461");
-    assert.equal(sent[0].session.cwd, "/tmp/repos/corvus");
-    assert.equal(sent[0].session.project, "corvus");
-    assert.equal(sent[0].options.timeoutMs, 5000);
-    assert.deepEqual(sent[0].args, { query: "bun runtime", limit: 8 });
-
-    assert.deepEqual(sent[1].args, { query: "clamp high", limit: 50 });
-    assert.deepEqual(sent[2].args, { query: "clamp low", limit: 1 });
-
-    assert.deepEqual(sent[3].args, {
-      content: "corvus uses plain JSON schema",
-      type: "fact",
-      confidence: 0.7,
-      importance: 0.5,
-      trust_level: "agent",
-    });
-
-    assert.equal(sent[4].session.harnessSessionId, "02b32060-6fd9-8602-90d5-77d1b7d61572");
-    assert.equal(sent[4].session.cwd, "/tmp/repos/agent-memory");
-    assert.equal(sent[4].session.project, "agent-memory");
-    assert.deepEqual(sent[4].args, {
-      retrieval_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-      memory_ids: ["cccccccc-cccc-cccc-cccc-cccccccccccc"],
-    });
-
-    assert.deepEqual(sent[5].args, {
-      action: "retire",
-      memory_id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
-      reason: "superseded",
-    });
-    assert.deepEqual(sent[6].args, {});
-
-    assert.deepEqual(warnings, []);
-    // session_shutdown disconnects the idle bridge synchronously.
-    pi.emit("session_shutdown", {}, ctx2);
-    assert.equal(bridge.disconnectIdleCount, 1);
-    assert.equal(runtime.bridge?.statusSnapshot().running, false);
-    runtime.closeNow();
-    assert.equal(bridge.closeCount, 1);
-    assert.equal(runtime.bridge?.statusSnapshot().closed, true);
-  });
-
-  it("rejects review(action='approve') without calling bridge", async () => {
-    const bridge = new InMemoryBridge();
-    const { runtime, pi } = setupTools({ config: { mem: "mem" }, bridge, report: () => {} });
-
-    const ctx: OmpContext = {
-      cwd: "/tmp/proj",
-      sessionManager: new FakeSessionManager("sid-no-approve"),
-    };
-    const res = await execTool(
-      pi,
-      "review",
-      {
-        action: "approve",
-        memory_id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
-        reason: "self-approve attempt",
-      },
-      ctx,
-    );
-
-    assert.equal(res.isError, true);
-    const parsed = JSON.parse(res.content[0].text) as { error: string; message: string };
-    assert.equal(parsed.error, "validation_error");
-    assert.match(parsed.message, /cannot approve/);
-    assert.equal(bridge.calls.length, 0);
-    assert.equal(runtime.bridge?.statusSnapshot().running, false);
-    assert.equal(runtime.bridge?.statusSnapshot().totalCalls, 0);
-  });
-
-  it("surfaces degraded, spooled, and validation_error bridge responses", async () => {
-    const bridge = new InMemoryBridge({
-      handlers: {
-        recall: () => ({
-          ok: true,
-          result: { degraded: true, reason: "server down", retrieval_id: null, items: [] },
-        }),
-        remember: ({ args }) => {
-          if (args.content === "bad") {
-            return {
-              ok: false,
-              error: { code: "validation_error", message: "invalid content" },
-              transportFailure: false,
-            };
-          }
-          return {
-            ok: true,
-            result: {
-              queued: true,
-              memory_id: "m-queued",
-              deduplicated: false,
-              reason: "spooled",
-            },
-          };
-        },
-        review: ({ args }) => ({
-          ok: true,
-          result: {
-            queued: true,
-            memory_id: args.memory_id,
-            action: args.action,
-            reason: "spooled",
-          },
-        }),
-        cite: () => ({
-          ok: true,
-          result: { degraded: true, reason: "server down", links: 0 },
-        }),
-        status: ({ session }) => ({
-          ok: true,
-          result: {
-            reachable: false,
-            reason: "server down",
-            harness_session_id: session.harnessSessionId,
-          },
-        }),
-      },
-    });
-
-    const { pi } = setupTools({ config: { mem: "mem" }, bridge });
-    const ctx: OmpContext = { cwd: "/tmp/p", sessionManager: new FakeSessionManager("sid-deg") };
-
-    const recallDeg = await execTool(pi, "recall", { query: "q" }, ctx);
-    assert.equal(recallDeg.isError, false);
-    assert.equal(recallDeg.details?.degraded, true);
-
-    const citeDeg = await execTool(pi, "cite", { retrieval_id: "r1" }, ctx);
-    assert.equal(citeDeg.isError, false);
-    assert.equal(citeDeg.details?.degraded, true);
-
-    const statusDeg = await execTool(pi, "status", {}, ctx);
-    assert.equal(statusDeg.isError, false);
-    assert.equal(statusDeg.details?.reachable, false);
-
-    // Spooled remember/review from mem bridge return isError: false.
-    const remQueued = await execTool(
-      pi,
-      "remember",
-      { content: "save offline", type: "fact" },
-      ctx,
-    );
-    assert.equal(remQueued.isError, false);
-    assert.equal(remQueued.details?.queued, true);
-
-    const revQueued = await execTool(
-      pi,
-      "review",
-      { action: "retire", memory_id: "m1", reason: "old" },
-      ctx,
-    );
-    assert.equal(revQueued.isError, false);
-    assert.equal(revQueued.details?.queued, true);
-
-    // Bridge validation_error returns isError: true.
-    const remBad = await execTool(pi, "remember", { content: "bad", type: "fact" }, ctx);
-    assert.equal(remBad.isError, true);
-    assert.equal(remBad.details?.error, "validation_error");
-  });
-
-  it("degrades on missing mem binary and notifies UI once", async () => {
-    const uiNotices: Array<{ msg: string; level?: string }> = [];
-    const { pi } = setupTools({ config: { mem: "/nonexistent/corvus-missing-mem" } });
-
-    const ctx: OmpContext = {
-      cwd: "/tmp/proj",
-      hasUI: true,
-      ui: {
-        notify: (msg, level) => uiNotices.push({ msg, level }),
-      },
-      sessionManager: new FakeSessionManager("sid-missing-bin"),
-    };
-
-    const recallRes = await execTool(pi, "recall", { query: "test" }, ctx);
-    assert.equal(recallRes.isError, false);
+    const inspectProps = schemaProps(mustTool(pi, "memory_inspect"));
     assert.deepEqual(
       {
-        degraded: recallRes.details?.degraded,
-        retrieval_id: recallRes.details?.retrieval_id,
-        items: recallRes.details?.items,
+        before: intBounds(inspectProps.before),
+        after: intBounds(inspectProps.after),
+        first: intBounds(inspectProps.first),
+        last: intBounds(inspectProps.last),
+        hops: intBounds(inspectProps.hops),
+        limit: intBounds(inspectProps.limit),
+        max_events: intBounds(inspectProps.max_events),
+        max_chars: intBounds(inspectProps.max_chars),
       },
-      { degraded: true, retrieval_id: null, items: [] },
+      {
+        before: [0, 10, 2],
+        after: [0, 10, 2],
+        first: [0, 10, 3],
+        last: [0, 10, 3],
+        hops: [1, 3, 1],
+        limit: [1, 100, 25],
+        max_events: [1, 25, 8],
+        max_chars: [200, 16000, 6000],
+      },
     );
 
-    const citeRes = await execTool(pi, "cite", { memory_ids: ["m1"] }, ctx);
-    assert.equal(citeRes.isError, false);
-    assert.equal(citeRes.details?.degraded, true);
-    assert.equal(citeRes.details?.links, 0);
-
-    const statusRes = await execTool(pi, "status", {}, ctx);
-    assert.equal(statusRes.isError, false);
-    assert.equal(statusRes.details?.reachable, false);
-    assert.equal(statusRes.details?.harness_session_id, "sid-missing-bin");
-
-    const remRes = await execTool(pi, "remember", { content: "x", type: "fact" }, ctx);
-    assert.equal(remRes.isError, true);
-    assert.equal(remRes.details?.queued, false);
-    assert.equal(remRes.details?.degraded, true);
-
-    const revRes = await execTool(
-      pi,
-      "review",
-      { action: "confirm", memory_id: "m1", reason: "still true" },
-      ctx,
+    const writeProps = schemaProps(mustTool(pi, "memory_write"));
+    assert.deepEqual(writeProps.type.enum, MEMORY_TYPES);
+    assert.equal((writeProps.relation as Record<string, unknown>).additionalProperties, false);
+    assert.equal(
+      ((writeProps.items as Record<string, unknown>).items as Record<string, unknown>)
+        .additionalProperties,
+      false,
     );
-    assert.equal(revRes.isError, true);
-    assert.equal(revRes.details?.queued, false);
-    assert.equal(revRes.details?.degraded, true);
 
-    // Only one warning emitted across all 5 bridge calls.
-    assert.equal(uiNotices.length, 1);
-    assert.equal(uiNotices[0].level, "warning");
-    assert.match(uiNotices[0].msg, /corvus:/);
+    const reviewProps = schemaProps(mustTool(pi, "memory_review"));
+    assert.deepEqual(reviewProps.action.enum, [
+      "retire",
+      "quarantine",
+      "confirm",
+      "flag_contradiction",
+    ]);
+    assert.equal((reviewProps.action.enum as string[]).includes("approve"), false);
   });
 
-  it("forwards config toolTimeoutMs and AbortSignal and degrades on transport errors", async () => {
-    const cfgPath = join(tempDir, "config.json");
-    writeFileSync(cfgPath, JSON.stringify({ mem: "mem", toolTimeoutMs: 75 }));
+  it("applies memory_search defaults, clamping, optional filters, and records citations", async () => {
+    const memUuid = "aaaa1111-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const graphUuid = "bbbb2222-cccc-4ddd-8eee-ffffffffffff";
+    const evUuid = "cccc3333-dddd-4eee-8fff-111111111111";
+    const retId = "99999999-8888-4777-8666-555555555555";
 
     const bridge = new InMemoryBridge({
       handlers: {
-        recall: () => ({
-          ok: false,
-          error: { code: "bridge_timeout", message: "mem bridge timed out after 75ms on recall" },
-          transportFailure: true,
-        }),
-        remember: () => ({
-          ok: false,
-          error: { code: "aborted", message: "mem bridge remember aborted (user stopped)" },
-          transportFailure: true,
+        memory_search: () => ({
+          ok: true,
+          result: {
+            degraded: false,
+            retrieval_id: retId,
+            request_event_id: "evt-1",
+            strategy: "omni_recall_v1",
+            memories: [
+              { memory_id: memUuid, content: "Use bun test", scope: "corvus", type: "fact" },
+            ],
+            graph: [{ memory_id: graphUuid, triple: "corvus -> uses -> bun" }],
+            events: [{ event_id: evUuid, content: "We switched to bun test" }],
+            returned_memories: 1,
+            returned_graph: 1,
+            returned_events: 1,
+            truncated: false,
+          },
         }),
       },
     });
-    const { pi } = setupTools({ configPath: cfgPath, bridge, report: () => {} });
+    const { runtime, pi } = setupTools({ config: { mem: "mem" }, bridge });
     const ctx: OmpContext = {
-      cwd: "/tmp/proj",
-      sessionManager: new FakeSessionManager("sid-hung"),
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-search"),
     };
 
-    const res1 = await execTool(pi, "recall", { query: "hang" }, ctx);
-    assert.equal(bridge.calls[0].options.timeoutMs, 75);
+    // Empty query browse with defaults
+    const res1 = await execTool(pi, "memory_search", {}, ctx);
     assert.equal(res1.isError, false);
-    assert.equal(res1.details?.degraded, true);
-    assert.match(String(res1.details?.reason), /timed out/);
+    assert.deepEqual(bridge.calls[0].args, {
+      query: "",
+      limit: 8,
+      include_events: true,
+      include_graph: true,
+      include_tools: false,
+      max_chars: 6000,
+    });
 
-    const ac = new AbortController();
-    const res2 = await execTool(
+    // Citations recorded automatically from memory_search result
+    assert.deepEqual(runtime.citations.resolveTag("sid-search", "mem", "aaaa1111"), {
+      kind: "mem",
+      fullId: memUuid,
+      retrievalId: retId,
+    });
+    assert.deepEqual(runtime.citations.resolveTag("sid-search", "mem", "bbbb2222"), {
+      kind: "mem",
+      fullId: graphUuid,
+      retrievalId: retId,
+    });
+    assert.deepEqual(runtime.citations.resolveTag("sid-search", "ev", "cccc3333"), {
+      kind: "ev",
+      fullId: evUuid,
+      retrievalId: retId,
+    });
+
+    // Clamping and optional parameters
+    await execTool(
       pi,
-      "remember",
-      { content: "abort me", type: "fact" },
-      ctx,
-      ac.signal,
-    );
-    assert.equal(bridge.calls[1].options.timeoutMs, 75);
-    assert.equal(bridge.calls[1].options.signal, ac.signal);
-    assert.equal(res2.isError, true);
-    assert.equal(res2.details?.queued, false);
-    assert.equal(res2.details?.degraded, true);
-    assert.match(String(res2.details?.reason), /user stopped/);
-  });
-
-  it("refuses tool calls when sessionId is missing", async () => {
-    const bridge = new InMemoryBridge();
-    const { runtime, pi } = setupTools({ config: { mem: "mem" }, bridge, report: () => {} });
-
-    const res = await execTool(pi, "recall", { query: "hi" }, { cwd: "/tmp/proj" });
-    assert.equal(res.isError, true);
-    assert.equal(res.details?.error, "invalid_args");
-    assert.equal(bridge.calls.length, 0);
-    assert.equal(runtime.bridge?.statusSnapshot().totalCalls, 0);
-  });
-
-  it("forwards optional tool parameters and keeps bridge open until last session shuts down", async () => {
-    const bridge = new InMemoryBridge({
-      responder: (call) => ({ ok: true, result: { ok: true, op: call.op } }),
-    });
-
-    const { runtime, pi: mainPi } = setupTools({
-      config: { mem: "mem" },
-      bridge,
-      report: () => {},
-    });
-    const subPi = new FakePi();
-    runtime.attach(subPi);
-
-    const mainCtx: OmpContext = {
-      cwd: "/tmp/proj",
-      sessionManager: new FakeSessionManager("sid-main"),
-    };
-    const subCtx: OmpContext = {
-      cwd: "/tmp/proj",
-      sessionManager: new FakeSessionManager("sid-sub"),
-    };
-
-    await execTool(
-      mainPi,
-      "recall",
-      { query: "schema", scopes: ["global"], limit: 12, types: ["decision", "fact"] },
-      mainCtx,
-    );
-    await execTool(
-      mainPi,
-      "remember",
+      "memory_search",
       {
-        content: "Prefer Bun for tests",
+        query: "NDJSON bridge",
+        scopes: ["corvus", "global"],
+        types: ["decision", "fact"],
+        limit: 999,
+        include_events: false,
+        include_graph: false,
+        include_tools: true,
+        since: "2026-01-01T00:00:00Z",
+        max_chars: 50,
+      },
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[1].args, {
+      query: "NDJSON bridge",
+      scopes: ["corvus", "global"],
+      types: ["decision", "fact"],
+      limit: 50,
+      include_events: false,
+      include_graph: false,
+      include_tools: true,
+      since: "2026-01-01T00:00:00Z",
+      max_chars: 200,
+    });
+  });
+
+  it("supports all 5 memory_inspect modes, clamping, unclamped neighbor bounds, and citation tracking", async () => {
+    const retId = "12121212-3434-4565-8787-909090909090";
+    const linkedEv = "dede1111-2222-4333-8444-555555555555";
+    const memId = "abab1111-2222-4333-8444-555555555555";
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_inspect: ({ args }) => {
+          if (args.memory_id) {
+            return {
+              ok: true,
+              result: {
+                degraded: false,
+                mode: "memory_sources",
+                retrieval_id: retId,
+                memory_id: args.memory_id,
+                events: [{ event_id: linkedEv, content: "source event" }],
+                found: true,
+              },
+            };
+          }
+          return { ok: true, result: { ok: true, mode: "ok" } };
+        },
+      },
+    });
+    const { runtime, pi } = setupTools({ config: { mem: "mem" }, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-inspect"),
+    };
+
+    // 1. memory_id mode + clamping + citations
+    await execTool(
+      pi,
+      "memory_inspect",
+      { memory_id: memId, include_tools: true, max_events: 99, max_chars: 99999 },
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[0].args, {
+      memory_id: memId,
+      include_tools: true,
+      max_events: 25,
+      max_chars: 16000,
+    });
+    assert.deepEqual(runtime.citations.resolveTag("sid-inspect", "ev", "dede1111"), {
+      kind: "ev",
+      fullId: linkedEv,
+      retrievalId: retId,
+    });
+
+    // 2. event_id mode passes before/after unclamped for Python validation
+    await execTool(pi, "memory_inspect", { event_id: linkedEv, before: -1, after: 40 }, ctx);
+    assert.deepEqual(bridge.calls[1].args, {
+      event_id: linkedEv,
+      include_tools: false,
+      before: -1,
+      after: 40,
+    });
+
+    // 3. session_id mode passes first/last unclamped
+    await execTool(pi, "memory_inspect", { session_id: "sess-1", first: 0, last: 20 }, ctx);
+    assert.deepEqual(bridge.calls[2].args, {
+      session_id: "sess-1",
+      include_tools: false,
+      first: 0,
+      last: 20,
+    });
+
+    // 4. entity mode clamps hops (1..3) and limit (1..100)
+    await execTool(
+      pi,
+      "memory_inspect",
+      { entity: "corvus", hops: 9, limit: 0, scopes: ["corvus"], types: ["fact"] },
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[3].args, {
+      entity: "corvus",
+      scopes: ["corvus"],
+      include_tools: false,
+      hops: 3,
+      limit: 1,
+      types: ["fact"],
+    });
+
+    // 5. status / empty args mode
+    await execTool(pi, "memory_inspect", { status: true }, ctx);
+    assert.deepEqual(bridge.calls[4].args, { status: true, include_tools: false });
+  });
+
+  it("supports memory_write single content, relation triple, and batch items with unclamped scores", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_write: () => ({ ok: true, result: { status: "active", memory_id: "m-1" } }),
+      },
+    });
+    const { pi } = setupTools({ config: { mem: "mem" }, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-write"),
+    };
+
+    // Single memory write (scores passed unclamped for Python validation)
+    await execTool(
+      pi,
+      "memory_write",
+      {
+        content: "Prefer Bun for corvus tests",
         type: "preference",
         scope: "corvus",
         key: "test-runner",
-        confidence: 0.9,
-        importance: 0.8,
+        confidence: 1.5,
+        importance: -0.2,
         trust_level: "user",
-        supersedes: "11111111-1111-1111-1111-111111111111",
-        source_event_ids: ["22222222-2222-2222-2222-222222222222"],
-        valid_from: "2026-11-01T00:00:00Z",
-        expires_at: "2027-11-01T00:00:00Z",
-        valid_to: "2027-12-01T00:00:00Z",
+        supersedes: "old-id",
+        source_event_ids: ["ev-1"],
+        valid_from: "2026-01-01T00:00:00Z",
+        expires_at: "2027-01-01T00:00:00Z",
+        valid_to: "2027-01-01T00:00:00Z",
       },
-      mainCtx,
+      ctx,
     );
-    await execTool(
-      mainPi,
-      "cite",
-      {
-        retrieval_id: "33333333-3333-3333-3333-333333333333",
-        memory_ids: ["44444444-4444-4444-4444-444444444444"],
-        context_event_ids: ["55555555-5555-5555-5555-555555555555"],
-        answer_event_id: "66666666-6666-6666-6666-666666666666",
-      },
-      mainCtx,
-    );
-    await execTool(
-      mainPi,
-      "review",
-      {
-        action: "flag_contradiction",
-        memory_id: "44444444-4444-4444-4444-444444444444",
-        reason: "conflicts with newer decision",
-        related_memory_id: "77777777-7777-7777-7777-777777777777",
-      },
-      mainCtx,
-    );
-
-    // Main shuts down while subagent is still active -> bridge stays alive.
-    mainPi.emit("session_shutdown", {}, mainCtx);
-    assert.equal(bridge.disconnectIdleCount, 0);
-    assert.equal(runtime.bridge?.statusSnapshot().running, true);
-
-    const subStatus = await execTool(subPi, "status", {}, subCtx);
-    assert.equal(subStatus.isError, false);
-
-    // Last active session shuts down -> bridge disconnects synchronously.
-    subPi.emit("session_shutdown", {}, subCtx);
-    assert.equal(bridge.disconnectIdleCount, 1);
-    assert.equal(runtime.bridge?.statusSnapshot().running, false);
-
-    const sent = bridge.calls;
-    assert.deepEqual(sent[0].args, {
-      query: "schema",
-      scopes: ["global"],
-      limit: 12,
-      types: ["decision", "fact"],
-    });
-    assert.deepEqual(sent[1].args, {
-      content: "Prefer Bun for tests",
+    assert.deepEqual(bridge.calls[0].args, {
+      content: "Prefer Bun for corvus tests",
       type: "preference",
       scope: "corvus",
       key: "test-runner",
-      confidence: 0.9,
-      importance: 0.8,
+      confidence: 1.5,
+      importance: -0.2,
       trust_level: "user",
-      supersedes: "11111111-1111-1111-1111-111111111111",
-      source_event_ids: ["22222222-2222-2222-2222-222222222222"],
-      valid_from: "2026-11-01T00:00:00Z",
-      expires_at: "2027-11-01T00:00:00Z",
-      valid_to: "2027-12-01T00:00:00Z",
+      supersedes: "old-id",
+      source_event_ids: ["ev-1"],
+      valid_from: "2026-01-01T00:00:00Z",
+      expires_at: "2027-01-01T00:00:00Z",
+      valid_to: "2027-01-01T00:00:00Z",
     });
-    assert.deepEqual(sent[2].args, {
-      retrieval_id: "33333333-3333-3333-3333-333333333333",
-      memory_ids: ["44444444-4444-4444-4444-444444444444"],
-      context_event_ids: ["55555555-5555-5555-5555-555555555555"],
-      answer_event_id: "66666666-6666-6666-6666-666666666666",
+
+    // Relation write
+    await execTool(
+      pi,
+      "memory_write",
+      {
+        relation: {
+          subject: "corvus",
+          predicate: "talks to",
+          object: "mem bridge",
+          subject_type: "SERVICE",
+          object_type: "SERVICE",
+        },
+        trust_level: "user",
+      },
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[1].args, {
+      relation: {
+        subject: "corvus",
+        predicate: "talks to",
+        object: "mem bridge",
+        subject_type: "SERVICE",
+        object_type: "SERVICE",
+      },
+      trust_level: "user",
     });
-    assert.deepEqual(sent[3].args, {
-      action: "flag_contradiction",
-      memory_id: "44444444-4444-4444-4444-444444444444",
-      reason: "conflicts with newer decision",
-      related_memory_id: "77777777-7777-7777-7777-777777777777",
+
+    // Batch write
+    await execTool(
+      pi,
+      "memory_write",
+      {
+        items: [
+          { content: "Fact A", type: "fact" },
+          { relation: { subject: "A", predicate: "uses", object: "B" } },
+        ],
+      },
+      ctx,
+    );
+    assert.deepEqual(bridge.calls[2].args, {
+      items: [
+        { content: "Fact A", type: "fact" },
+        { relation: { subject: "A", predicate: "uses", object: "B" } },
+      ],
     });
-    assert.equal(sent[4].session.harnessSessionId, "sid-sub");
   });
 
-  it("disables bridge and degrades tool calls on malformed config.json", async () => {
-    const mainCtx: OmpContext = {
-      cwd: "/tmp/proj",
-      sessionManager: new FakeSessionManager("sid-main"),
-    };
-    const badCfg = join(tempDir, "bad-config.json");
-    writeFileSync(badCfg, "{broken");
-    const badErrors: string[] = [];
-    const badBridge = new InMemoryBridge();
-    const { runtime: badRuntime, pi: badPi } = setupTools({
-      configPath: badCfg,
-      bridge: badBridge,
-      report: (m) => badErrors.push(m),
+  it("rejects memory_review(action='approve') without calling bridge and forwards valid actions to review op", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        review: ({ args }) => ({
+          ok: true,
+          result: { action: args.action, memory_id: args.memory_id, status: "retired" },
+        }),
+      },
     });
-    assert.equal(badRuntime.bridge, null);
-    const badRecall = await execTool(badPi, "recall", { query: "x" }, mainCtx);
-    assert.equal(badRecall.isError, false);
-    assert.equal(badRecall.details?.degraded, true);
-    const badRemember = await execTool(badPi, "remember", { content: "x", type: "fact" }, mainCtx);
-    assert.equal(badRemember.isError, true);
-    assert.equal(badRemember.details?.queued, false);
-    assert.equal(badBridge.calls.length, 0);
-    assert.equal(badErrors.length, 1);
+    const { pi } = setupTools({ config: { mem: "mem" }, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-review"),
+    };
+
+    for (const action of ["approve", "APPROVE", " Approve "]) {
+      const blocked = await execTool(
+        pi,
+        "memory_review",
+        { action, memory_id: "mem-1", reason: "attempt" },
+        ctx,
+      );
+      assert.equal(blocked.isError, true);
+      assert.equal(blocked.details?.error, "validation_error");
+      assert.match(String(blocked.details?.message), /mem review/);
+    }
+    assert.equal(bridge.calls.length, 0);
+
+    const okRes = await execTool(
+      pi,
+      "memory_review",
+      {
+        action: "flag_contradiction",
+        memory_id: "mem-1",
+        reason: "conflicts with new policy",
+        related_memory_id: "mem-2",
+      },
+      ctx,
+    );
+    assert.equal(okRes.isError, false);
+    assert.equal(bridge.calls.length, 1);
+    assert.equal(bridge.calls[0].op, "review");
+    assert.deepEqual(bridge.calls[0].args, {
+      action: "flag_contradiction",
+      memory_id: "mem-1",
+      reason: "conflicts with new policy",
+      related_memory_id: "mem-2",
+    });
+  });
+
+  it("tracks active sessionId and cwd across switches for all 4 tools", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_search: () => ({ ok: true, result: { degraded: false, memories: [] } }),
+        memory_inspect: () => ({ ok: true, result: { reachable: true } }),
+        memory_write: () => ({ ok: true, result: { status: "active" } }),
+        review: () => ({ ok: true, result: { status: "retired" } }),
+      },
+    });
+    const { pi } = setupTools({ config: { mem: "mem" }, bridge });
+
+    const sm1 = new FakeSessionManager("sid-a");
+    const ctx1: OmpContext = { cwd: "/work/alpha", sessionManager: sm1 };
+    const sm2 = new FakeSessionManager("sid-b");
+    const ctx2: OmpContext = { cwd: "/work/beta", sessionManager: sm2 };
+
+    await execTool(pi, "memory_search", { query: "q" }, ctx1);
+    await execTool(pi, "memory_inspect", { status: true }, ctx2);
+    await execTool(pi, "memory_write", { content: "x" }, ctx1);
+    await execTool(pi, "memory_review", { action: "retire", memory_id: "m1", reason: "old" }, ctx2);
+
+    assert.deepEqual(
+      bridge.calls.map((c) => [c.op, c.session]),
+      [
+        ["memory_search", { harnessSessionId: "sid-a", cwd: "/work/alpha", project: "alpha" }],
+        ["memory_inspect", { harnessSessionId: "sid-b", cwd: "/work/beta", project: "beta" }],
+        ["memory_write", { harnessSessionId: "sid-a", cwd: "/work/alpha", project: "alpha" }],
+        ["review", { harnessSessionId: "sid-b", cwd: "/work/beta", project: "beta" }],
+      ],
+    );
+  });
+
+  it("surfaces degraded, spooled, validation_error, and unknown_op responses cleanly", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_search: () => ({
+          ok: true,
+          result: { degraded: true, reason: "server offline", memories: [], graph: [], events: [] },
+        }),
+        memory_write: () => ({
+          ok: true,
+          result: { queued: true, spooled: true },
+        }),
+        memory_inspect: () => ({
+          ok: false,
+          error: { code: "unknown_op", message: "unknown op: memory_inspect" },
+          transportFailure: false,
+        }),
+        review: () => ({
+          ok: false,
+          error: { code: "validation_error", message: "bad memory_id" },
+          transportFailure: false,
+        }),
+      },
+    });
+    const { pi } = setupTools({ config: { mem: "mem" }, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-err"),
+    };
+
+    const s = await execTool(pi, "memory_search", { query: "test" }, ctx);
+    assert.equal(s.isError, false);
+    assert.equal(s.details?.degraded, true);
+
+    const w = await execTool(pi, "memory_write", { content: "note" }, ctx);
+    assert.equal(w.isError, false);
+    assert.equal(w.details?.queued, true);
+
+    const i = await execTool(pi, "memory_inspect", { entity: "foo" }, ctx);
+    assert.equal(i.isError, true);
+    assert.equal(i.details?.error, "unknown_op");
+
+    const r = await execTool(
+      pi,
+      "memory_review",
+      { action: "retire", memory_id: "bad", reason: "old" },
+      ctx,
+    );
+    assert.equal(r.isError, true);
+    assert.equal(r.details?.error, "validation_error");
+  });
+
+  it("degrades all 4 tools on missing mem binary and notifies UI strictly once", async () => {
+    const uiNotices: Array<{ msg: string; level?: string }> = [];
+    const missingBin = join(tempDir, "definitely-missing-mem");
+    const { pi } = setupTools({ config: { mem: missingBin } });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      ui: { notify: (msg, level) => uiNotices.push({ msg, level }) },
+      sessionManager: new FakeSessionManager("sid-missing-bin"),
+    };
+
+    const searchRes = await execTool(pi, "memory_search", { query: "x" }, ctx);
+    assertDegradedPayload(searchRes, {
+      degraded: true,
+      retrieval_id: null,
+      request_event_id: null,
+      strategy: "omni_recall_v1",
+      memories: [],
+      graph: [],
+      events: [],
+      returned_memories: 0,
+      returned_graph: 0,
+      returned_events: 0,
+      truncated: false,
+      char_count: 0,
+    });
+
+    const statusRes = await execTool(pi, "memory_inspect", {}, ctx);
+    assertDegradedPayload(statusRes, { mode: "status", reachable: false });
+
+    const inspectEntityRes = await execTool(pi, "memory_inspect", { entity: "corvus" }, ctx);
+    assertDegradedPayload(inspectEntityRes, {
+      degraded: true,
+      retrieval_id: null,
+      request_event_id: null,
+      mode: "graph",
+      found: false,
+      items: [],
+      events: [],
+      truncated: false,
+    });
+
+    const writeRes = await execTool(pi, "memory_write", { content: "x" }, ctx);
+    assert.equal(writeRes.isError, true);
+    assert.equal(writeRes.details?.queued, false);
+
+    const reviewRes = await execTool(
+      pi,
+      "memory_review",
+      { action: "retire", memory_id: "m1", reason: "old" },
+      ctx,
+    );
+    assert.equal(reviewRes.isError, true);
+
+    assert.equal(uiNotices.length, 1);
+    assert.equal(uiNotices[0].level, "warning");
+  });
+
+  it("forwards toolTimeoutMs and AbortSignal, refuses missing sessionId, and degrades on malformed config.json", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_search: () => ({
+          ok: false,
+          error: { code: "bridge_timeout", message: "timed out" },
+          transportFailure: true,
+        }),
+      },
+    });
+    const { pi } = setupTools({ config: { mem: "mem", toolTimeoutMs: 3210 }, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      sessionManager: new FakeSessionManager("sid-opts"),
+    };
+    const ac = new AbortController();
+    const timeoutRes = await execTool(pi, "memory_search", { query: "q" }, ctx, ac.signal);
+    assert.equal(timeoutRes.isError, false);
+    assert.equal(timeoutRes.details?.degraded, true);
+    assert.equal(bridge.calls[0].options.timeoutMs, 3210);
+    assert.equal(bridge.calls[0].options.signal, ac.signal);
+
+    // Missing sessionId refused without calling bridge for every tool
+    const noSidCtx: OmpContext = { cwd: "/tmp/corvus" };
+    for (const [name, params] of [
+      ["memory_search", { query: "q" }],
+      ["memory_inspect", { status: true }],
+      ["memory_write", { content: "c" }],
+      ["memory_review", { action: "retire", memory_id: "m1", reason: "r" }],
+    ] as const) {
+      const res = await execTool(pi, name, params, noSidCtx);
+      assert.equal(res.isError, true);
+      assert.equal(res.details?.error, "missing_session");
+    }
+    assert.equal(bridge.calls.length, 1);
+
+    // Malformed config.json disables bridge cleanly
+    const badCfg = join(tempDir, "bad.json");
+    writeFileSync(badCfg, "{bad");
+    const warnings: string[] = [];
+    const { pi: badPi } = setupTools({ configPath: badCfg, report: (m) => warnings.push(m) });
+    assert.equal(warnings.length, 1);
+    const badSearch = await execTool(badPi, "memory_search", { query: "q" }, ctx);
+    assert.equal(badSearch.isError, false);
+    assert.equal(badSearch.details?.degraded, true);
+    const badStatus = await execTool(badPi, "memory_inspect", {}, ctx);
+    assert.equal(badStatus.isError, false);
+    assert.equal(badStatus.details?.reachable, false);
   });
 });

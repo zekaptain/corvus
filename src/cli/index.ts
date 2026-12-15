@@ -6,6 +6,9 @@
 import {
   CORVUS_VERSION,
   DEFAULT_EXTENSIONS_DIR,
+  DEFAULT_PER_TURN_RECALL_MAX_CHARS,
+  DEFAULT_PER_TURN_RECALL_MAX_ITEMS,
+  DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
   DEFAULT_SESSION_START_MAX_CHARS,
   DEFAULT_SESSION_START_MAX_ITEMS,
   DEFAULT_SESSION_START_TIMEOUT_MS,
@@ -13,9 +16,11 @@ import {
   OWNER_MARKER,
 } from "../constants.ts";
 import {
+  type AutoCaptureStatus,
   type ExtensionTargetOptions,
   type InstallResult,
   InstallerError,
+  type PerTurnRecallStatus,
   type SessionStartStatus,
   type StatusResult,
   type UninstallResult,
@@ -45,6 +50,9 @@ const VALUE_FLAGS = new Set([
   "--session-start-max-chars",
   "--session-start-max-items",
   "--session-start-timeout-ms",
+  "--per-turn-recall-max-chars",
+  "--per-turn-recall-max-items",
+  "--per-turn-recall-timeout-ms",
 ]);
 
 function usageText(): string {
@@ -55,9 +63,15 @@ function usageText(): string {
     "  corvus install   [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
     "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
     "                   [--session-start-max-items N] [--session-start-timeout-ms N]",
+    "                   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N]",
+    "                   [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N]",
+    "                   [--[no-]auto-capture]",
     "  corvus status    [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
     "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
-    "                   [--session-start-max-items N] [--session-start-timeout-ms N] [--json]",
+    "                   [--session-start-max-items N] [--session-start-timeout-ms N]",
+    "                   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N]",
+    "                   [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N]",
+    "                   [--[no-]auto-capture] [--json]",
     "  corvus uninstall [--dir PATH]",
     "",
     "Options:",
@@ -72,6 +86,13 @@ function usageText(): string {
     `  --session-start-max-chars N    max characters for injected block (default: ${DEFAULT_SESSION_START_MAX_CHARS})`,
     `  --session-start-max-items N    max items for injected block (default: ${DEFAULT_SESSION_START_MAX_ITEMS})`,
     `  --session-start-timeout-ms N   bridge timeout in ms for session-start injection (default: ${DEFAULT_SESSION_START_TIMEOUT_MS})`,
+    "  --per-turn-recall              enable gated per-turn auto-recall (default: off)",
+    "  --no-per-turn-recall           disable gated per-turn auto-recall",
+    `  --per-turn-recall-max-chars N  max characters for per-turn recall block (default: ${DEFAULT_PER_TURN_RECALL_MAX_CHARS})`,
+    `  --per-turn-recall-max-items N  max items for per-turn recall block (default: ${DEFAULT_PER_TURN_RECALL_MAX_ITEMS})`,
+    `  --per-turn-recall-timeout-ms N bridge timeout in ms for per-turn recall (default: ${DEFAULT_PER_TURN_RECALL_TIMEOUT_MS})`,
+    "  --auto-capture                 enable non-blocking background memory capture (default: off)",
+    "  --no-auto-capture              disable non-blocking background memory capture",
     "  --json                         output status as JSON (with `corvus status`)",
     "  -h, --help                     show this help and exit",
     "  -v, --version                  show version and exit",
@@ -118,6 +139,16 @@ function parseFlags(args: string[]): ParsedFlags {
     }
     if (arg === "--session-start-injection" || arg === "--no-session-start-injection") {
       options.sessionStartInjection = arg === "--session-start-injection";
+      seen.add(arg);
+      continue;
+    }
+    if (arg === "--per-turn-recall" || arg === "--no-per-turn-recall") {
+      options.perTurnRecall = arg === "--per-turn-recall";
+      seen.add(arg);
+      continue;
+    }
+    if (arg === "--auto-capture" || arg === "--no-auto-capture") {
+      options.autoCapture = arg === "--auto-capture";
       seen.add(arg);
       continue;
     }
@@ -168,6 +199,15 @@ function parseFlags(args: string[]): ParsedFlags {
       case "--session-start-timeout-ms":
         options.sessionStartTimeoutMs = parsePositiveInt(value, flag);
         break;
+      case "--per-turn-recall-max-chars":
+        options.perTurnRecallMaxChars = parsePositiveInt(value, flag);
+        break;
+      case "--per-turn-recall-max-items":
+        options.perTurnRecallMaxItems = parsePositiveInt(value, flag);
+        break;
+      case "--per-turn-recall-timeout-ms":
+        options.perTurnRecallTimeoutMs = parsePositiveInt(value, flag);
+        break;
     }
   }
 
@@ -176,6 +216,14 @@ function parseFlags(args: string[]): ParsedFlags {
 
 function formatSessionStartSummary(status: SessionStartStatus): string {
   return `sessionStartInjection: ${status.enabled ? "enabled" : "disabled"} (maxChars=${status.maxChars}, maxItems=${status.maxItems}, timeoutMs=${status.timeoutMs})`;
+}
+
+function formatPerTurnRecallSummary(status: PerTurnRecallStatus): string {
+  return `perTurnRecall: ${status.enabled ? "enabled" : "disabled"} (maxChars=${status.maxChars}, maxItems=${status.maxItems}, timeoutMs=${status.timeoutMs})`;
+}
+
+function formatAutoCaptureSummary(status: AutoCaptureStatus): string {
+  return `autoCapture: ${status.enabled ? "enabled" : "disabled"}`;
 }
 
 function formatOthersLine(count: number): string | null {
@@ -193,6 +241,8 @@ function renderInstallResult(result: InstallResult, io: CliIO): void {
   io.stdout(headline);
   io.stdout(`runs: ${result.command}`);
   io.stdout(formatSessionStartSummary(result.sessionStart));
+  io.stdout(formatPerTurnRecallSummary(result.perTurnRecall));
+  io.stdout(formatAutoCaptureSummary(result.autoCapture));
   const others = formatOthersLine(result.otherExtensionsCount);
   if (others) io.stdout(others);
   for (const warning of result.warnings) {
@@ -214,6 +264,8 @@ function renderStatusResult(result: StatusResult, asJson: boolean, io: CliIO): v
       command: result.command,
       sessionStartInjection: result.sessionStartInjection,
       sessionStart: result.sessionStart,
+      perTurnRecall: result.perTurnRecall,
+      autoCapture: result.autoCapture,
       siblingConflict: result.siblingConflict,
       warnings: result.warnings,
     };
@@ -239,6 +291,12 @@ function renderStatusResult(result: StatusResult, asJson: boolean, io: CliIO): v
   }
   if (result.sessionStart) {
     io.stdout(formatSessionStartSummary(result.sessionStart));
+  }
+  if (result.perTurnRecall) {
+    io.stdout(formatPerTurnRecallSummary(result.perTurnRecall));
+  }
+  if (result.autoCapture) {
+    io.stdout(formatAutoCaptureSummary(result.autoCapture));
   }
   const others = formatOthersLine(result.otherExtensionsCount);
   if (others) io.stdout(others);

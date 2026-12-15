@@ -1,4 +1,5 @@
 import type {
+  OmpAssistantTextRenderer,
   OmpCommandDefinition,
   OmpCommandMessage,
   OmpContext,
@@ -76,6 +77,7 @@ export class FakePi implements OmpExtensionAPI {
   >();
   readonly tools = new Map<string, OmpToolDefinition>();
   readonly commands = new Map<string, OmpCommandDefinition>();
+  readonly assistantTextRenderers: OmpAssistantTextRenderer[] = [];
   readonly sentMessages: OmpCommandMessage[] = [];
   readonly actionMethodCalls: string[] = [];
   readonly pi: { VERSION: string };
@@ -96,6 +98,10 @@ export class FakePi implements OmpExtensionAPI {
 
   registerCommand(name: string, definition: OmpCommandDefinition): void {
     this.commands.set(name, definition);
+  }
+
+  registerAssistantTextRenderer(renderer: OmpAssistantTextRenderer): void {
+    this.assistantTextRenderers.push(renderer);
   }
 
   sendMessage(message: OmpCommandMessage): void {
