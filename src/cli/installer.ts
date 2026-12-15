@@ -42,7 +42,14 @@ import {
 import {
   DEFAULT_AGENT_MEMORY_HOME,
   DEFAULT_AGENT_MEMORY_PORT,
+  DEFAULT_AUTO_CAPTURE,
+  DEFAULT_AUTO_CAPTURE_CONFIG,
   DEFAULT_MEM_COMMAND,
+  DEFAULT_PER_TURN_RECALL,
+  DEFAULT_PER_TURN_RECALL_CONFIG,
+  DEFAULT_PER_TURN_RECALL_MAX_CHARS,
+  DEFAULT_PER_TURN_RECALL_MAX_ITEMS,
+  DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
   DEFAULT_SESSION_START_CONFIG,
   DEFAULT_SESSION_START_INJECTION,
   DEFAULT_SESSION_START_MAX_CHARS,
@@ -74,6 +81,11 @@ export interface ExtensionTargetOptions {
   sessionStartMaxChars?: number;
   sessionStartMaxItems?: number;
   sessionStartTimeoutMs?: number;
+  perTurnRecall?: boolean;
+  perTurnRecallMaxChars?: number;
+  perTurnRecallMaxItems?: number;
+  perTurnRecallTimeoutMs?: number;
+  autoCapture?: boolean;
   /** Override source directory containing extension files (for tests). */
   sourceDir?: string;
 }
@@ -92,11 +104,24 @@ export interface SessionStartStatus {
   timeoutMs: number;
 }
 
+export interface PerTurnRecallStatus {
+  enabled: boolean;
+  maxChars: number;
+  maxItems: number;
+  timeoutMs: number;
+}
+
+export interface AutoCaptureStatus {
+  enabled: boolean;
+}
+
 export interface InstallResult {
   target: string;
   action: "installed" | "updated" | "unchanged";
   command: string;
   sessionStart: SessionStartStatus;
+  perTurnRecall: PerTurnRecallStatus;
+  autoCapture: AutoCaptureStatus;
   otherExtensionsCount: number;
   siblingConflict: string | null;
   warnings: string[];
@@ -111,6 +136,8 @@ export interface StatusResult {
   command: string | null;
   sessionStartInjection: boolean | null;
   sessionStart: SessionStartStatus | null;
+  perTurnRecall: PerTurnRecallStatus | null;
+  autoCapture: AutoCaptureStatus | null;
   siblingConflict: string | null;
   warnings: string[];
   otherExtensionsCount: number;
@@ -513,6 +540,8 @@ function uninstalledStatusResult(
     command: null,
     sessionStartInjection: null,
     sessionStart: null,
+    perTurnRecall: null,
+    autoCapture: null,
     siblingConflict,
     warnings,
     otherExtensionsCount,
@@ -592,6 +621,23 @@ export function installExtension(options: InstallOptions): InstallResult {
     "--session-start-timeout-ms",
     DEFAULT_SESSION_START_TIMEOUT_MS,
   );
+  const perTurnRecall = options.perTurnRecall ?? DEFAULT_PER_TURN_RECALL;
+  const perTurnRecallMaxChars = resolvePositiveIntOption(
+    options.perTurnRecallMaxChars,
+    "--per-turn-recall-max-chars",
+    DEFAULT_PER_TURN_RECALL_MAX_CHARS,
+  );
+  const perTurnRecallMaxItems = resolvePositiveIntOption(
+    options.perTurnRecallMaxItems,
+    "--per-turn-recall-max-items",
+    DEFAULT_PER_TURN_RECALL_MAX_ITEMS,
+  );
+  const perTurnRecallTimeoutMs = resolvePositiveIntOption(
+    options.perTurnRecallTimeoutMs,
+    "--per-turn-recall-timeout-ms",
+    DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
+  );
+  const autoCapture = options.autoCapture ?? DEFAULT_AUTO_CAPTURE;
   const sourceDir = options.sourceDir ?? defaultSourceDir();
 
   if (existsSync(extensionsDir)) {
@@ -632,6 +678,11 @@ export function installExtension(options: InstallOptions): InstallResult {
     sessionStartMaxChars,
     sessionStartMaxItems,
     sessionStartTimeoutMs,
+    perTurnRecall,
+    perTurnRecallMaxChars,
+    perTurnRecallMaxItems,
+    perTurnRecallTimeoutMs,
+    autoCapture,
   });
   const command = formatMemCommand(memPath, homePath, port, spoolOnly);
   const sessionStart: SessionStartStatus = {
@@ -639,6 +690,15 @@ export function installExtension(options: InstallOptions): InstallResult {
     maxChars: sessionStartMaxChars,
     maxItems: sessionStartMaxItems,
     timeoutMs: sessionStartTimeoutMs,
+  };
+  const perTurnRecallStatus: PerTurnRecallStatus = {
+    enabled: perTurnRecall,
+    maxChars: perTurnRecallMaxChars,
+    maxItems: perTurnRecallMaxItems,
+    timeoutMs: perTurnRecallTimeoutMs,
+  };
+  const autoCaptureStatus: AutoCaptureStatus = {
+    enabled: autoCapture,
   };
   const inspected = inspectTarget(target);
 
@@ -671,6 +731,8 @@ export function installExtension(options: InstallOptions): InstallResult {
         action: "unchanged",
         command,
         sessionStart,
+        perTurnRecall: perTurnRecallStatus,
+        autoCapture: autoCaptureStatus,
         otherExtensionsCount: countOtherExtensions(extensionsDir),
         siblingConflict: sibling?.path ?? null,
         warnings,
@@ -746,6 +808,8 @@ export function installExtension(options: InstallOptions): InstallResult {
       action: "updated",
       command,
       sessionStart,
+      perTurnRecall: perTurnRecallStatus,
+      autoCapture: autoCaptureStatus,
       otherExtensionsCount: countOtherExtensions(extensionsDir),
       siblingConflict: sibling?.path ?? null,
       warnings,
@@ -776,6 +840,8 @@ export function installExtension(options: InstallOptions): InstallResult {
     action: "installed",
     command,
     sessionStart,
+    perTurnRecall: perTurnRecallStatus,
+    autoCapture: autoCaptureStatus,
     otherExtensionsCount: countOtherExtensions(extensionsDir),
     siblingConflict: sibling?.path ?? null,
     warnings,
@@ -846,6 +912,26 @@ export function statusExtension(options: StatusOptions): StatusResult {
     installedSessionStart.timeoutMs,
   );
 
+  const installedPerTurn = installedCfg?.perTurnRecall ?? DEFAULT_PER_TURN_RECALL_CONFIG;
+  const comparedPerTurnRecall = options.perTurnRecall ?? installedPerTurn.enabled;
+  const comparedPerTurnMaxChars = resolvePositiveIntOption(
+    options.perTurnRecallMaxChars,
+    "--per-turn-recall-max-chars",
+    installedPerTurn.maxChars,
+  );
+  const comparedPerTurnMaxItems = resolvePositiveIntOption(
+    options.perTurnRecallMaxItems,
+    "--per-turn-recall-max-items",
+    installedPerTurn.maxItems,
+  );
+  const comparedPerTurnTimeoutMs = resolvePositiveIntOption(
+    options.perTurnRecallTimeoutMs,
+    "--per-turn-recall-timeout-ms",
+    installedPerTurn.timeoutMs,
+  );
+  const installedAutoCapture = installedCfg?.autoCapture ?? DEFAULT_AUTO_CAPTURE_CONFIG;
+  const comparedAutoCapture = options.autoCapture ?? installedAutoCapture.enabled;
+
   const desired = buildDesiredFiles(sourceDir, {
     mem: memForComparison,
     home: homePath,
@@ -855,6 +941,11 @@ export function statusExtension(options: StatusOptions): StatusResult {
     sessionStartMaxChars: comparedMaxChars,
     sessionStartMaxItems: comparedMaxItems,
     sessionStartTimeoutMs: comparedTimeoutMs,
+    perTurnRecall: comparedPerTurnRecall,
+    perTurnRecallMaxChars: comparedPerTurnMaxChars,
+    perTurnRecallMaxItems: comparedPerTurnMaxItems,
+    perTurnRecallTimeoutMs: comparedPerTurnTimeoutMs,
+    autoCapture: comparedAutoCapture,
   });
 
   const fileStates: Record<string, string> = {};
@@ -902,6 +993,15 @@ export function statusExtension(options: StatusOptions): StatusResult {
     maxItems: installedSessionStart.maxItems,
     timeoutMs: installedSessionStart.timeoutMs,
   };
+  const perTurnRecallStatus: PerTurnRecallStatus = {
+    enabled: installedPerTurn.enabled,
+    maxChars: installedPerTurn.maxChars,
+    maxItems: installedPerTurn.maxItems,
+    timeoutMs: installedPerTurn.timeoutMs,
+  };
+  const autoCaptureStatus: AutoCaptureStatus = {
+    enabled: installedAutoCapture.enabled,
+  };
 
   const ok =
     inspected.manifest.version === CORVUS_VERSION &&
@@ -916,6 +1016,8 @@ export function statusExtension(options: StatusOptions): StatusResult {
     command,
     sessionStartInjection: installedSessionStart.enabled,
     sessionStart: sessionStartStatus,
+    perTurnRecall: perTurnRecallStatus,
+    autoCapture: autoCaptureStatus,
     siblingConflict: sibling?.path ?? null,
     warnings,
     otherExtensionsCount,

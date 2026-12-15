@@ -103,6 +103,10 @@ describe("/corvus slash command (MEM-43)", () => {
       getCorvusArgumentCompletions("s").map((c) => c.value),
       ["status"],
     );
+    assert.deepEqual(
+      getCorvusArgumentCompletions("capture ").map((c) => c.value),
+      ["capture status", "capture on", "capture off"],
+    );
     assert.deepEqual(getCorvusArgumentCompletions("nope"), []);
   });
 
@@ -164,6 +168,14 @@ describe("/corvus slash command (MEM-43)", () => {
     assert.match(
       resEmpty.content,
       /Session-start injection: disabled \(source=config, maxChars=2400, maxItems=12, timeoutMs=1500, injectedInSession=false\)/,
+    );
+    assert.match(
+      resEmpty.content,
+      /Per-turn recall: disabled \(source=config, maxChars=900, maxItems=4, timeoutMs=300\)/,
+    );
+    assert.match(
+      resEmpty.content,
+      /Auto-capture: disabled \(source=config, turns=0, compactions=0\)/,
     );
 
     assert.equal(pi.sentMessages.length, 1);
@@ -493,6 +505,58 @@ describe("/corvus slash command (MEM-43)", () => {
       assert.match(badRes.content, /Unknown \/corvus/);
       assert.match(badRes.content, /Corvus commands:/);
     }
+  });
+
+  it("toggles background auto-capture in-session via /corvus capture without modifying config.json", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        extract_turn: () => ({ ok: true, result: { queued: true } }),
+      },
+    });
+    const cfgPath = join(tmpDir, "capture-config.json");
+    const initialCfg = JSON.stringify({ mem: "mem", autoCapture: false }, null, 2);
+    writeFileSync(cfgPath, initialCfg);
+
+    const { pi, cmd } = setupCommand({ configPath: cfgPath, bridge });
+    const ctx: OmpContext = {
+      cwd: "/tmp/repos/corvus",
+      hasUI: false,
+      sessionManager: new FakeSessionManager("sid-capture-cmd"),
+    };
+
+    const st0 = await cmd.handler("capture status", ctx);
+    assert.match(st0.content, /Auto-capture: disabled \(source=config, turns=0, compactions=0\)/);
+
+    const onRes = await cmd.handler("capture on", ctx);
+    assert.match(onRes.content, /Auto-capture is now enabled for this session/);
+    assert.match(onRes.content, /config\.json=false was not modified/);
+    assert.match(onRes.content, /source=override/);
+
+    const userMsg = {
+      role: "user",
+      content: [{ type: "text", text: "Always run bun run ci before merging any pull request." }],
+      timestamp: Date.now(),
+    };
+    pi.emitSync("session_start", { type: "session_start" }, ctx);
+    (ctx.sessionManager as FakeSessionManager).push({
+      type: "message",
+      id: "u-cap-1",
+      message: userMsg,
+    });
+    pi.emitSync("message_end", { type: "message_end", message: userMsg }, ctx);
+
+    assert.equal(bridge.calls.filter((c) => c.op === "extract_turn").length, 1);
+
+    const st1 = await cmd.handler("capture", ctx);
+    assert.match(st1.content, /Auto-capture: enabled \(source=override, turns=1, compactions=0\)/);
+
+    const offRes = await cmd.handler("capture off", ctx);
+    assert.match(offRes.content, /Auto-capture is now disabled for this session/);
+
+    const badCap = await cmd.handler("capture approve", ctx);
+    assert.match(badCap.content, /Unknown \/corvus capture subcommand/);
+
+    assert.equal(readFileSync(cfgPath, "utf8"), initialCfg);
   });
 
   it("ignores corvus-command custom_message in OmpMapper", () => {

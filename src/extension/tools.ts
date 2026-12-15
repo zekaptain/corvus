@@ -1,468 +1,577 @@
 /**
- * Session-bound native memory tools registered into omp via `pi.registerTool`.
+ * Consolidated native omp memory tools (4-tool surface) backed by `mem bridge`.
  *
- * All persistence, redaction, deterministic uuid5 IDs, quarantine screening, spooling,
- * and recorded recall SQL live in `agent-memory` behind `mem bridge`.
+ * Registers `memory_search`, `memory_inspect`, `memory_write`, and `memory_review`
+ * with strict JSON schemas (`additionalProperties: false`), feeds returned
+ * `(retrieval_id, memory_ids, event_ids)` into `CitationTracker` for inline
+ * `[[mem:...]]` / `[[ev:...]]` auto-citations, and enforces human-only `approve`
+ * refusal before any bridge call.
  */
 
-import type { BridgeCallResult, BridgeOp, BridgePort } from "./bridge.ts";
-import { DEFAULT_AGENT_ID } from "./config.ts";
+import type { BridgeCallResult, BridgeOp, BridgePort, BridgeSessionRef } from "./bridge.ts";
+import type { CitationTracker } from "./citations.ts";
 import {
   type OmpContext,
+  type OmpExtensionAPI,
   type OmpHost,
   type OmpToolDefinition,
-  type OmpToolRegistrar,
   type OmpToolResult,
   readSessionRef,
 } from "./omp.ts";
 
-export const MEMORY_TOOL_NAMES = ["recall", "remember", "cite", "review", "status"] as const;
-export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
+export const MEMORY_TOOL_NAMES = [
+  "memory_search",
+  "memory_inspect",
+  "memory_write",
+  "memory_review",
+] as const;
 
-export const DEFAULT_RECALL_LIMIT = 8;
-export const MAX_RECALL_LIMIT = 50;
-export const DEFAULT_CONFIDENCE = 0.7;
-export const DEFAULT_IMPORTANCE = 0.5;
-export const DEFAULT_TRUST_LEVEL = "agent";
+export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
 
 const MEMORY_TYPES = ["fact", "preference", "decision", "procedure", "observation", "profile"];
 const TRUST_LEVELS = ["user", "agent", "tool"];
-// Human-only approval invariant: `approve` is intentionally omitted from the tool schema.
+// Never expose "approve" to in-omp tools; approval stays human-only via `mem review`.
 const AGENT_REVIEW_ACTIONS = ["retire", "quarantine", "confirm", "flag_contradiction"];
 
-export interface ToolRegistrationOptions {
+const APPROVE_REFUSAL_MESSAGE =
+  "Agents cannot approve memories from omp. Ask the human to run `mem review` in a terminal.";
+
+export interface ToolRegistryOptions {
+  timeoutMs?: number;
   toolTimeoutMs?: number;
-  host?: OmpHost;
   disabledReason?: string;
+  host?: OmpHost;
+  citations?: CitationTracker;
 }
 
-function jsonResult(payload: Record<string, unknown>, isError = false): OmpToolResult {
+function jsonToolResult(details: Record<string, unknown>, isError = false): OmpToolResult {
   return {
-    content: [{ type: "text", text: JSON.stringify(payload) }],
-    details: payload,
+    content: [{ type: "text", text: JSON.stringify(details, null, 2) }],
+    details,
     isError,
   };
 }
 
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
+function requireSessionRef(ctx: OmpContext | undefined): BridgeSessionRef | null {
+  const ref = readSessionRef(ctx);
+  if (!ref.harnessSessionId) {
+    return null;
+  }
+  return {
+    harnessSessionId: ref.harnessSessionId,
+    cwd: ref.cwd,
+    project: ref.project,
+  };
 }
 
-function optionalStringArray(value: unknown): string[] | undefined {
+function missingSessionResult(toolName: string): OmpToolResult {
+  return jsonToolResult(
+    {
+      ok: false,
+      error: "missing_session",
+      message: `${toolName}: active omp session id is unavailable from sessionManager`,
+    },
+    true,
+  );
+}
+
+function formatBridgeFailure(
+  op: BridgeOp,
+  result: Extract<BridgeCallResult, { ok: false }>,
+  modeHint?: string,
+): OmpToolResult {
+  const details: Record<string, unknown> = {
+    ok: false,
+    error: result.error.code,
+    message: result.error.message,
+  };
+
+  if (result.transportFailure) {
+    if (op === "memory_search") {
+      return jsonToolResult(
+        {
+          degraded: true,
+          reason: result.error.message,
+          retrieval_id: null,
+          request_event_id: null,
+          strategy: "omni_recall_v1",
+          memories: [],
+          graph: [],
+          events: [],
+          returned_memories: 0,
+          returned_graph: 0,
+          returned_events: 0,
+          truncated: false,
+          char_count: 0,
+        },
+        false,
+      );
+    }
+    if (op === "memory_inspect") {
+      if (modeHint === "status") {
+        return jsonToolResult(
+          {
+            mode: "status",
+            reachable: false,
+            reason: result.error.message,
+          },
+          false,
+        );
+      }
+      return jsonToolResult(
+        {
+          degraded: true,
+          reason: result.error.message,
+          retrieval_id: null,
+          request_event_id: null,
+          mode: modeHint ?? "inspect",
+          found: false,
+          items: [],
+          events: [],
+          truncated: false,
+        },
+        false,
+      );
+    }
+    if (op === "memory_write") {
+      return jsonToolResult({ ...details, queued: false }, true);
+    }
+  }
+
+  return jsonToolResult(details, true);
+}
+
+function stringListOrUndefined(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
   return value.filter((item): item is string => typeof item === "string");
 }
 
-function numberValue(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+function stringOrUndefined(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
-function clampRecallLimit(value: unknown): number {
-  const raw =
-    typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : DEFAULT_RECALL_LIMIT;
-  return Math.max(1, Math.min(MAX_RECALL_LIMIT, raw));
+function boolOrDefault(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
 }
 
-function compactRecord(input: Record<string, unknown>): Record<string, unknown> {
+function clampedInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function intOrUndefined(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.trunc(value);
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function compactArgs(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (value !== undefined) {
-      out[key] = value;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      out[k] = v;
     }
   }
   return out;
 }
 
-async function callBridgeOrDegrade(
-  op: BridgeOp,
-  args: Record<string, unknown>,
-  signal: AbortSignal | undefined,
-  ctx: OmpContext | undefined,
-  bridge: BridgePort | null,
-  options: ToolRegistrationOptions,
-  onTransportDegraded: (
-    reason: string,
-    session: { harnessSessionId: string; cwd?: string; project?: string },
-  ) => OmpToolResult,
-): Promise<OmpToolResult> {
-  options.host?.rememberContext(ctx);
-  const session = readSessionRef(ctx);
-  if (!session.harnessSessionId) {
-    return jsonResult(
-      {
-        error: "invalid_args",
-        message: "missing active session id from ctx.sessionManager.getSessionId()",
-      },
-      true,
-    );
+function normalizeRelation(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
   }
-
-  if (!bridge) {
-    return onTransportDegraded(options.disabledReason ?? "memory bridge is disabled", {
-      harnessSessionId: session.harnessSessionId,
-      cwd: session.cwd,
-      project: session.project,
-    });
-  }
-
-  const res: BridgeCallResult<Record<string, unknown>> = await bridge.call(
-    op,
-    {
-      harnessSessionId: session.harnessSessionId,
-      cwd: session.cwd,
-      project: session.project,
-    },
-    args,
-    {
-      timeoutMs: options.toolTimeoutMs,
-      signal,
-    },
-  );
-
-  if (res.ok) {
-    return jsonResult(res.result, false);
-  }
-
-  if (res.transportFailure) {
-    return onTransportDegraded(res.error.message, {
-      harnessSessionId: session.harnessSessionId,
-      cwd: session.cwd,
-      project: session.project,
-    });
-  }
-
-  return jsonResult(
-    {
-      error: res.error.code,
-      message: res.error.message,
-    },
-    true,
-  );
+  const obj = value as Record<string, unknown>;
+  return compactArgs({
+    subject: stringOrUndefined(obj.subject),
+    predicate: stringOrUndefined(obj.predicate),
+    object: stringOrUndefined(obj.object),
+    subject_type: stringOrUndefined(obj.subject_type),
+    object_type: stringOrUndefined(obj.object_type),
+  });
 }
 
-export function buildToolDefinitions(
+function normalizeWriteItem(raw: Record<string, unknown>): Record<string, unknown> {
+  return compactArgs({
+    content: stringOrUndefined(raw.content),
+    type: stringOrUndefined(raw.type),
+    relation: normalizeRelation(raw.relation),
+    scope: stringOrUndefined(raw.scope),
+    key: stringOrUndefined(raw.key),
+    confidence: numberOrUndefined(raw.confidence),
+    importance: numberOrUndefined(raw.importance),
+    trust_level: stringOrUndefined(raw.trust_level),
+    supersedes: stringOrUndefined(raw.supersedes),
+    source_event_ids: stringListOrUndefined(raw.source_event_ids),
+    valid_from: stringOrUndefined(raw.valid_from),
+    expires_at: stringOrUndefined(raw.expires_at),
+    valid_to: stringOrUndefined(raw.valid_to),
+  });
+}
+
+const RELATION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["subject", "predicate", "object"],
+  properties: {
+    subject: { type: "string", description: "Subject entity name." },
+    predicate: { type: "string", description: "Active verb phrase relating subject to object." },
+    object: { type: "string", description: "Object entity name." },
+    subject_type: { type: "string", description: "Optional subject entity type (e.g. SERVICE)." },
+    object_type: { type: "string", description: "Optional object entity type (e.g. DATABASE)." },
+  },
+};
+
+const WRITE_ITEM_PROPERTIES: Record<string, unknown> = {
+  content: {
+    type: "string",
+    description: "Concise, self-contained memory statement (required unless relation is provided).",
+  },
+  type: {
+    type: "string",
+    enum: MEMORY_TYPES,
+    default: "fact",
+    description: "Memory category (defaults to fact).",
+  },
+  relation: {
+    ...RELATION_SCHEMA,
+    description: "Optional typed relation triple stored as a fact memory.",
+  },
+  scope: { type: "string", description: "Target scope (defaults to current project or global)." },
+  key: { type: "string", description: "Optional stable key for superseding updates." },
+  confidence: { type: "number", minimum: 0, maximum: 1, default: 0.7 },
+  importance: { type: "number", minimum: 0, maximum: 1, default: 0.5 },
+  trust_level: {
+    type: "string",
+    enum: TRUST_LEVELS,
+    default: "agent",
+    description: "user, agent, or tool (tool-derived writes start quarantined).",
+  },
+  supersedes: { type: "string", description: "UUID of an older memory this replaces." },
+  source_event_ids: {
+    type: "array",
+    items: { type: "string" },
+    description: "Optional source event UUIDs supporting this memory.",
+  },
+  valid_from: { type: "string", description: "Optional ISO-8601 validity start timestamp." },
+  expires_at: { type: "string", description: "Optional ISO-8601 expiration timestamp." },
+  valid_to: { type: "string", description: "Optional ISO-8601 validity end timestamp." },
+};
+
+function inspectModeOf(params: Record<string, unknown>): string {
+  if (typeof params.memory_id === "string" && params.memory_id.trim()) {
+    return "memory_sources";
+  }
+  if (typeof params.event_id === "string" && params.event_id.trim()) {
+    return "neighbors";
+  }
+  if (typeof params.session_id === "string" && params.session_id.trim()) {
+    return "session_edges";
+  }
+  if (typeof params.entity === "string" && params.entity.trim()) {
+    return "graph";
+  }
+  return "status";
+}
+
+export function createMemoryTools(
   bridge: BridgePort | null,
-  options: ToolRegistrationOptions = {},
+  options: ToolRegistryOptions = {},
 ): OmpToolDefinition[] {
-  const recallTool: OmpToolDefinition = {
-    name: "recall",
-    label: "Recall Memory",
-    description:
-      "Search memory. Returns ranked active memories with a retrieval_id for cite.\n" +
-      "query: free text; empty returns the most important recent memories.\n" +
-      'scopes: default ["global", <project>]. types: fact, preference, decision, procedure,\n' +
-      "observation, profile. Every call is logged with what was returned.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["query"],
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Free-text search query (empty string returns the most important recent memories).",
+  const timeoutMs = options.toolTimeoutMs ?? options.timeoutMs;
+  const disabledReason = options.disabledReason;
+  const host = options.host;
+  const citations = options.citations;
+
+  const invoke = async (
+    toolName: MemoryToolName,
+    op: BridgeOp,
+    args: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    ctx: OmpContext | undefined,
+    modeHint?: string,
+  ): Promise<OmpToolResult> => {
+    host?.rememberContext(ctx);
+    if (!bridge) {
+      return formatBridgeFailure(
+        op,
+        {
+          ok: false,
+          error: {
+            code: "bridge_disabled",
+            message: disabledReason ?? "corvus memory bridge is disabled",
+          },
+          transportFailure: true,
         },
-        scopes: {
-          type: "array",
-          items: { type: "string" },
-          description: 'Scopes to search; defaults to ["global", <project>].',
-        },
-        limit: {
-          type: "integer",
-          minimum: 1,
-          maximum: MAX_RECALL_LIMIT,
-          default: DEFAULT_RECALL_LIMIT,
-          description: "Maximum number of memories to return (1 to 50, default 8).",
-        },
-        types: {
-          type: "array",
-          items: { type: "string", enum: MEMORY_TYPES },
-          description: "Optional filter by memory type.",
+        modeHint,
+      );
+    }
+    const session = requireSessionRef(ctx);
+    if (!session) {
+      return missingSessionResult(toolName);
+    }
+    const res = await bridge.call(op, session, args, { signal, timeoutMs });
+    if (!res.ok) {
+      return formatBridgeFailure(op, res, modeHint);
+    }
+    if (citations && (op === "memory_search" || op === "memory_inspect")) {
+      citations.recordFromToolResult(session.harnessSessionId, res.result);
+    }
+    return jsonToolResult(res.result, false);
+  };
+
+  return [
+    {
+      name: "memory_search",
+      label: "Memory Search",
+      description:
+        "Search active memories (including structured lesson claims and aliases), 1-hop graph " +
+        "relations, and past session messages in one call. Omit or leave query empty to browse " +
+        "recent high-importance memories. Cite relied-upon memories inline as [[mem:<id>]] " +
+        "and past events as [[ev:<id>]] (shown 8-char ID or full UUID; auto-recorded and stripped before display).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: {
+            type: "string",
+            description: "Search query text (omit or pass empty string for recent top memories).",
+          },
+          scopes: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional scopes (defaults to current project + global).",
+          },
+          types: {
+            type: "array",
+            items: { type: "string", enum: MEMORY_TYPES },
+            description: "Optional memory type filter.",
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 50,
+            default: 8,
+            description: "Maximum memories to return (1-50).",
+          },
+          include_events: {
+            type: "boolean",
+            default: true,
+            description: "Include ranked past session message matches (default true).",
+          },
+          include_graph: {
+            type: "boolean",
+            default: true,
+            description:
+              "Include 1-hop graph relation matches for entities in query (default true).",
+          },
+          include_tools: {
+            type: "boolean",
+            default: false,
+            description: "Include tool_call/tool_result events when searching past messages.",
+          },
+          since: {
+            type: "string",
+            description: "Optional ISO-8601 lower bound for past session events.",
+          },
+          max_chars: {
+            type: "integer",
+            minimum: 200,
+            maximum: 16000,
+            default: 6000,
+            description: "Total character budget across returned sections (200-16000).",
+          },
         },
       },
-    },
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
-      const args = compactRecord({
-        query: stringValue(params?.query) ?? "",
-        scopes: optionalStringArray(params?.scopes),
-        limit: clampRecallLimit(params?.limit),
-        types: optionalStringArray(params?.types),
-      });
-      return callBridgeOrDegrade("recall", args, signal, ctx, bridge, options, (reason) =>
-        jsonResult(
-          {
-            degraded: true,
-            reason,
-            retrieval_id: null,
-            items: [],
-          },
-          false,
-        ),
-      );
-    },
-  };
-
-  const rememberTool: OmpToolDefinition = {
-    name: "remember",
-    label: "Remember",
-    description:
-      "Store one durable memory: a fact, preference, decision, procedure, observation,\n" +
-      "or profile attribute. Not for transient task state. trust_level: user (the user said\n" +
-      "it), agent (you inferred it), tool (came from tool output; quarantined until the user\n" +
-      "approves it). Content with invisible or direction-changing characters or\n" +
-      "instruction-like text is also written quarantined regardless of trust_level and waits\n" +
-      "for the user to approve it with `mem review`.\n" +
-      "Pass supersedes=<memory_id> when correcting an existing memory. Identical content\n" +
-      "in the same scope is confirmed rather than duplicated.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["content", "type"],
-      properties: {
-        content: {
-          type: "string",
-          minLength: 1,
-          description: "Durable memory statement to store.",
-        },
-        type: {
-          type: "string",
-          enum: MEMORY_TYPES,
-          description: "Memory category.",
-        },
-        scope: {
-          type: "string",
-          description: 'Scope for the memory (defaults to current project or "global").',
-        },
-        key: {
-          type: "string",
-          description: "Optional short lookup key.",
-        },
-        confidence: {
-          type: "number",
-          minimum: 0,
-          maximum: 1,
-          default: DEFAULT_CONFIDENCE,
-          description: "Confidence score between 0 and 1 (default 0.7).",
-        },
-        importance: {
-          type: "number",
-          minimum: 0,
-          maximum: 1,
-          default: DEFAULT_IMPORTANCE,
-          description: "Importance score between 0 and 1 (default 0.5).",
-        },
-        trust_level: {
-          type: "string",
-          enum: TRUST_LEVELS,
-          default: DEFAULT_TRUST_LEVEL,
-          description: "Provenance trust level (default agent).",
-        },
-        supersedes: {
-          type: "string",
-          description: "Optional UUID of an older memory this supersedes.",
-        },
-        source_event_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional source event UUIDs.",
-        },
-        valid_from: {
-          type: "string",
-          description: "Optional ISO-8601 start timestamp.",
-        },
-        expires_at: {
-          type: "string",
-          description: "Optional ISO-8601 expiration timestamp.",
-        },
-        valid_to: {
-          type: "string",
-          description: "Optional ISO-8601 end timestamp.",
-        },
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+        const args = compactArgs({
+          query: stringOrUndefined(params.query) ?? "",
+          scopes: stringListOrUndefined(params.scopes),
+          types: stringListOrUndefined(params.types),
+          limit: clampedInt(params.limit, 8, 1, 50),
+          include_events: boolOrDefault(params.include_events, true),
+          include_graph: boolOrDefault(params.include_graph, true),
+          include_tools: boolOrDefault(params.include_tools, false),
+          since: stringOrUndefined(params.since),
+          max_chars: clampedInt(params.max_chars, 6000, 200, 16000),
+        });
+        return invoke("memory_search", "memory_search", args, signal, ctx);
       },
     },
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
-      const args = compactRecord({
-        content: stringValue(params?.content) ?? "",
-        type: stringValue(params?.type) ?? "",
-        scope: stringValue(params?.scope),
-        key: stringValue(params?.key),
-        confidence: numberValue(params?.confidence, DEFAULT_CONFIDENCE),
-        importance: numberValue(params?.importance, DEFAULT_IMPORTANCE),
-        trust_level: stringValue(params?.trust_level) ?? DEFAULT_TRUST_LEVEL,
-        supersedes: stringValue(params?.supersedes),
-        source_event_ids: optionalStringArray(params?.source_event_ids),
-        valid_from: stringValue(params?.valid_from),
-        expires_at: stringValue(params?.expires_at),
-        valid_to: stringValue(params?.valid_to),
-      });
-      return callBridgeOrDegrade("remember", args, signal, ctx, bridge, options, (reason) =>
-        jsonResult(
-          {
-            queued: false,
-            degraded: true,
-            reason,
+    {
+      name: "memory_inspect",
+      label: "Memory Inspect",
+      description:
+        "Inspect provenance, surrounding transcript context, multi-hop entity graph, or ledger " +
+        "status. Pass at most one target: memory_id (linked source events), event_id (surrounding " +
+        "events), session_id (first/last session events), entity (multi-hop graph walk), or " +
+        "status=true (or empty args) for ledger and session status.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          memory_id: { type: "string", description: "Memory UUID whose source events to inspect." },
+          event_id: { type: "string", description: "Anchor event UUID for neighbor context." },
+          session_id: { type: "string", description: "Session UUID for opening/closing events." },
+          entity: { type: "string", description: "Entity name to walk in the relation graph." },
+          status: {
+            type: "boolean",
+            description: "When true (or when no target is given), return ledger & session status.",
           },
-          true,
-        ),
-      );
-    },
-  };
-
-  const citeTool: OmpToolDefinition = {
-    name: "cite",
-    label: "Cite Memory",
-    description:
-      "Record what an answer was based on: the recall it used and the memories it relied\n" +
-      "on. Call it when you answer using recalled memory. Without answer_event_id a\n" +
-      "placeholder answer event is created and returned.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        retrieval_id: {
-          type: "string",
-          description: "UUID returned by recall.",
-        },
-        memory_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Memory UUIDs relied on in the answer.",
-        },
-        context_event_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Event UUIDs relied on in the answer.",
-        },
-        answer_event_id: {
-          type: "string",
-          description: "Optional explicit assistant_msg event UUID.",
+          scopes: { type: "array", items: { type: "string" } },
+          include_tools: {
+            type: "boolean",
+            default: false,
+            description: "Include tool_call/tool_result events when reading event context/sources.",
+          },
+          before: { type: "integer", minimum: 0, maximum: 10, default: 2 },
+          after: { type: "integer", minimum: 0, maximum: 10, default: 2 },
+          first: { type: "integer", minimum: 0, maximum: 10, default: 3 },
+          last: { type: "integer", minimum: 0, maximum: 10, default: 3 },
+          hops: { type: "integer", minimum: 1, maximum: 3, default: 1 },
+          limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+          types: { type: "array", items: { type: "string", enum: MEMORY_TYPES } },
+          max_events: { type: "integer", minimum: 1, maximum: 25, default: 8 },
+          max_chars: { type: "integer", minimum: 200, maximum: 16000, default: 6000 },
         },
       },
-    },
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
-      const args = compactRecord({
-        retrieval_id: stringValue(params?.retrieval_id),
-        memory_ids: optionalStringArray(params?.memory_ids),
-        context_event_ids: optionalStringArray(params?.context_event_ids),
-        answer_event_id: stringValue(params?.answer_event_id),
-      });
-      return callBridgeOrDegrade("cite", args, signal, ctx, bridge, options, (reason) =>
-        jsonResult(
-          {
-            degraded: true,
-            reason,
-            links: 0,
-          },
-          false,
-        ),
-      );
-    },
-  };
-
-  const reviewTool: OmpToolDefinition = {
-    name: "review",
-    label: "Review Memory",
-    description:
-      "Change a memory's standing. action: retire (wrong or obsolete), quarantine (hide\n" +
-      "until the user reviews it), confirm (still true), flag_contradiction (conflicts with\n" +
-      "related_memory_id). reason is required. You cannot approve a quarantined memory:\n" +
-      "only the user can, with `mem review`.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      required: ["action", "memory_id", "reason"],
-      properties: {
-        action: {
-          type: "string",
-          enum: AGENT_REVIEW_ACTIONS,
-          description: "Review action (agents cannot approve quarantined memories).",
-        },
-        memory_id: {
-          type: "string",
-          description: "UUID of the memory being reviewed.",
-        },
-        reason: {
-          type: "string",
-          minLength: 1,
-          description: "Required reason for this review action.",
-        },
-        related_memory_id: {
-          type: "string",
-          description: "Conflicting memory UUID when action is flag_contradiction.",
-        },
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+        const modeHint = inspectModeOf(params);
+        const args = compactArgs({
+          memory_id: stringOrUndefined(params.memory_id),
+          event_id: stringOrUndefined(params.event_id),
+          session_id: stringOrUndefined(params.session_id),
+          entity: stringOrUndefined(params.entity),
+          status: typeof params.status === "boolean" ? params.status : undefined,
+          scopes: stringListOrUndefined(params.scopes),
+          include_tools: boolOrDefault(params.include_tools, false),
+          before: intOrUndefined(params.before),
+          after: intOrUndefined(params.after),
+          first: intOrUndefined(params.first),
+          last: intOrUndefined(params.last),
+          hops: params.hops !== undefined ? clampedInt(params.hops, 1, 1, 3) : undefined,
+          limit: params.limit !== undefined ? clampedInt(params.limit, 25, 1, 100) : undefined,
+          types: stringListOrUndefined(params.types),
+          max_events:
+            params.max_events !== undefined ? clampedInt(params.max_events, 8, 1, 25) : undefined,
+          max_chars:
+            params.max_chars !== undefined
+              ? clampedInt(params.max_chars, 6000, 200, 16000)
+              : undefined,
+        });
+        return invoke("memory_inspect", "memory_inspect", args, signal, ctx, modeHint);
       },
     },
-    execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
-      options.host?.rememberContext(ctx);
-      if (params?.action === "approve") {
-        return jsonResult(
-          {
-            error: "validation_error",
-            message:
-              "omp sessions cannot approve memories; only the user can approve with `mem review`",
+    {
+      name: "memory_write",
+      label: "Memory Write",
+      description:
+        "Store a durable memory (fact, preference, decision, procedure, observation, profile), " +
+        "a typed entity relation triple, or a batch of up to 20 items in one call. Default type " +
+        "is fact. Tool-derived writes start quarantined until human approval.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          ...WRITE_ITEM_PROPERTIES,
+          items: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            description:
+              "Batch of up to 20 memories/relations to store together (mutually exclusive with top-level content/relation).",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: WRITE_ITEM_PROPERTIES,
+            },
           },
-          true,
-        );
-      }
-      const args = compactRecord({
-        action: stringValue(params?.action) ?? "",
-        memory_id: stringValue(params?.memory_id) ?? "",
-        reason: stringValue(params?.reason) ?? "",
-        related_memory_id: stringValue(params?.related_memory_id),
-      });
-      return callBridgeOrDegrade("review", args, signal, ctx, bridge, options, (reason) =>
-        jsonResult(
-          {
-            queued: false,
-            degraded: true,
-            reason,
-          },
-          true,
-        ),
-      );
+        },
+      },
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+        const rawItems = Array.isArray(params.items)
+          ? params.items.map((entry) =>
+              entry && typeof entry === "object" && !Array.isArray(entry)
+                ? normalizeWriteItem(entry as Record<string, unknown>)
+                : entry,
+            )
+          : undefined;
+        const args = compactArgs({
+          ...normalizeWriteItem(params),
+          items: rawItems,
+        });
+        return invoke("memory_write", "memory_write", args, signal, ctx);
+      },
     },
-  };
-
-  const statusTool: OmpToolDefinition = {
-    name: "status",
-    label: "Memory Status",
-    description:
-      "Whether the memory server is reachable, this session's id, how much is waiting\n" +
-      "in the spool, and how many records the ledger rejected.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      properties: {},
-    },
-    execute: async (_toolCallId, _params, signal, _onUpdate, ctx) =>
-      callBridgeOrDegrade("status", {}, signal, ctx, bridge, options, (reason, session) =>
-        jsonResult(
-          {
-            reachable: false,
-            reason,
-            agent_id: DEFAULT_AGENT_ID,
-            harness_session_id: session.harnessSessionId,
-            project: session.project ?? null,
+    {
+      name: "memory_review",
+      label: "Memory Review",
+      description:
+        "Record a lifecycle review action on a memory: retire, quarantine, confirm, or " +
+        "flag_contradiction. Agents cannot approve memories; approval is human-only via `mem review`.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "memory_id", "reason"],
+        properties: {
+          action: {
+            type: "string",
+            enum: AGENT_REVIEW_ACTIONS,
+            description: "Lifecycle action (approve is forbidden for agents).",
           },
-          false,
-        ),
-      ),
-  };
-
-  return [recallTool, rememberTool, citeTool, reviewTool, statusTool];
+          memory_id: { type: "string", description: "Target memory UUID." },
+          reason: { type: "string", description: "Explanation for the lifecycle action." },
+          related_memory_id: {
+            type: "string",
+            description: "Optional related memory UUID (e.g. for flag_contradiction).",
+          },
+        },
+      },
+      execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+        const action = stringOrUndefined(params.action) ?? "";
+        if (action.trim().toLowerCase() === "approve") {
+          return jsonToolResult(
+            {
+              ok: false,
+              error: "validation_error",
+              message: APPROVE_REFUSAL_MESSAGE,
+            },
+            true,
+          );
+        }
+        const args = compactArgs({
+          action,
+          memory_id: stringOrUndefined(params.memory_id) ?? "",
+          reason: stringOrUndefined(params.reason) ?? "",
+          related_memory_id: stringOrUndefined(params.related_memory_id),
+        });
+        return invoke("memory_review", "review", args, signal, ctx);
+      },
+    },
+  ];
 }
 
 export function registerMemoryTools(
-  pi: OmpToolRegistrar,
+  pi: OmpExtensionAPI,
   bridge: BridgePort | null,
-  options: ToolRegistrationOptions = {},
-): void {
+  options: ToolRegistryOptions = {},
+): OmpToolDefinition[] {
+  const defs = createMemoryTools(bridge, options);
   if (typeof pi.registerTool !== "function") {
-    return;
+    return [];
   }
-  for (const tool of buildToolDefinitions(bridge, options)) {
-    pi.registerTool(tool);
+  for (const def of defs) {
+    pi.registerTool(def);
   }
+  return defs;
 }

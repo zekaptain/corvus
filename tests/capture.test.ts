@@ -29,6 +29,7 @@ import type {
   OmpSessionEntry,
 } from "../src/extension/omp.ts";
 import { RecordSink, buildMemArgs } from "../src/extension/sink.ts";
+import { MEMORY_TOOL_NAMES } from "../src/extension/tools.ts";
 import { FakeSessionManager as BaseFakeSessionManager, FakePi } from "./helpers/fake-omp.ts";
 
 class FakeSessionManager extends BaseFakeSessionManager {
@@ -1193,7 +1194,7 @@ setTimeout(() => {}, 20);
             type: "tool_call",
             toolName,
             toolCallId,
-            input: toolName === "recall" ? { query: "adr" } : {},
+            input: toolName === "memory_search" ? { query: "adr" } : {},
           },
           ctx,
           1,
@@ -1239,20 +1240,33 @@ setTimeout(() => {}, 20);
       );
     }
 
-    // An MCP tool result carrying serverName must NOT be misclassified as Corvus native.
-    const mcpMsg = {
-      role: "toolResult",
-      toolCallId: "call_mcp_recall",
-      toolName: "recall",
-      content: [{ type: "text", text: "{}" }],
-      details: { serverName: "other-mcp", mcpToolName: "recall" },
-      isError: false,
-      timestamp: 1795575576000,
-    };
-    sm.push({ type: "message", id: "msg_mcp_recall", message: mcpMsg });
-    records.push(...mapper.handle("message_end", { type: "message_end", message: mcpMsg }, ctx, 1));
+    // MCP tool results carrying serverName must NOT be misclassified as Corvus native.
+    const mcpShadowedNames = [
+      "memory_search",
+      "memory_inspect",
+      "memory_write",
+      "memory_review",
+    ] as const;
+    for (const mcpName of mcpShadowedNames) {
+      const mcpMsg = {
+        role: "toolResult",
+        toolCallId: `call_mcp_${mcpName}`,
+        toolName: mcpName,
+        content: [{ type: "text", text: "{}" }],
+        details: { serverName: "other-mcp", mcpToolName: mcpName },
+        isError: false,
+        timestamp: 1795575576000,
+      };
+      sm.push({ type: "message", id: `msg_mcp_${mcpName}`, message: mcpMsg });
+      records.push(
+        ...mapper.handle("message_end", { type: "message_end", message: mcpMsg }, ctx, 1),
+      );
+    }
 
-    for (const toolName of ["recall", "remember", "cite", "review", "status"]) {
+    assert.equal(MEMORY_TOOL_NAMES.length, 4);
+    assert.deepEqual([...CORVUS_NATIVE_TOOLS], [...MEMORY_TOOL_NAMES]);
+
+    for (const toolName of MEMORY_TOOL_NAMES) {
       const callRec = records.find(
         (r) => r.kind === "tool_call" && r.source_key === `call_${toolName}`,
       );
@@ -1282,13 +1296,15 @@ setTimeout(() => {}, 20);
       assert.equal(resRec.payload?.memory_op, undefined);
     }
 
-    const mcpRec = records.find(
-      (r) => r.kind === "tool_result" && r.source_key === "call_mcp_recall",
-    );
-    assert.ok(mcpRec);
-    assert.equal(mcpRec.payload?.mcp_server, "other-mcp");
-    assert.equal(mcpRec.payload?.extension, undefined);
-    assert.equal(mcpRec.payload?.memory_op, undefined);
+    for (const mcpName of mcpShadowedNames) {
+      const mcpRec = records.find(
+        (r) => r.kind === "tool_result" && r.source_key === `call_mcp_${mcpName}`,
+      );
+      assert.ok(mcpRec, `missing MCP tool_result for ${mcpName}`);
+      assert.equal(mcpRec.payload?.mcp_server, "other-mcp");
+      assert.equal(mcpRec.payload?.extension, undefined);
+      assert.equal(mcpRec.payload?.memory_op, undefined);
+    }
   });
 
   it("never misclassifies corvus-memory custom_message as user_msg even when leafId points to it", () => {

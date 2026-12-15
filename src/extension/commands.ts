@@ -1,15 +1,15 @@
 /**
  * User-facing `/corvus` slash command registered via `pi.registerCommand`.
  *
- * Per MEM-41 probe findings:
- * - Registered as `/corvus` (omp 19.2.1 has a built-in `/memory` command that silently
- *   shadows `pi.registerCommand("memory", ...)`).
+ * - Registered as `/corvus` (never `/memory`).
  * - Emits formatted output via `pi.sendMessage({ customType: "corvus-command", content, display: true })`
  *   so it surfaces in both headless and interactive runs without misclassifying as `user_msg`.
  * - Notifies interactive UI concisely via `ctx.ui.notify` and `ctx.ui.setStatus` when `ctx.hasUI`.
+ * - Supports `status`, `inject [status|on|off|preview]`, `capture [status|on|off]`, and `help`.
  * - Never exposes any `approve` subcommand (approval remains terminal-only via `mem review`).
  */
 
+import type { AutoCaptureController, AutoCaptureStatusSnapshot } from "./auto-capture.ts";
 import type { BridgePort, BridgeStatusSnapshot } from "./bridge.ts";
 import {
   type OmpCommandCompletion,
@@ -31,6 +31,7 @@ export interface CommandRegistrationOptions {
   sink: RecordSink | null;
   bridge: BridgePort | null;
   injector: SessionStartInjector | null;
+  autoCapture?: AutoCaptureController | null;
   host?: OmpHost;
   disabledReason?: string;
   statusTimeoutMs?: number;
@@ -38,10 +39,16 @@ export interface CommandRegistrationOptions {
 
 const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
   { value: "status", label: "status — Show ledger, capture, bridge, and injection status" },
-  { value: "inject status", label: "inject status — Show session-start injection settings" },
-  { value: "inject on", label: "inject on — Enable session-start injection for this session" },
-  { value: "inject off", label: "inject off — Disable session-start injection for this session" },
+  {
+    value: "inject status",
+    label: "inject status — Show session-start & per-turn recall settings",
+  },
+  { value: "inject on", label: "inject on — Enable memory injection for this session" },
+  { value: "inject off", label: "inject off — Disable memory injection for this session" },
   { value: "inject preview", label: "inject preview — Preview bounded session-start memories" },
+  { value: "capture status", label: "capture status — Show background auto-capture status" },
+  { value: "capture on", label: "capture on — Enable background auto-capture for this session" },
+  { value: "capture off", label: "capture off — Disable background auto-capture for this session" },
   { value: "help", label: "help — Show /corvus command usage" },
 ];
 
@@ -58,10 +65,13 @@ export function formatCorvusUsage(): string {
     "Corvus commands:",
     "  /corvus                  Show Corvus status and diagnostics",
     "  /corvus status           Show ledger, capture, bridge, and injection status",
-    "  /corvus inject status    Show session-start injection state and limits",
-    "  /corvus inject on        Enable session-start injection for this session only",
-    "  /corvus inject off       Disable session-start injection for this session only",
+    "  /corvus inject status    Show session-start injection and per-turn recall state",
+    "  /corvus inject on        Enable memory injection for this session only",
+    "  /corvus inject off       Disable memory injection for this session only",
     "  /corvus inject preview   Preview the bounded active-memory block for this session",
+    "  /corvus capture status   Show background auto-capture state",
+    "  /corvus capture on       Enable background auto-capture for this session only",
+    "  /corvus capture off      Disable background auto-capture for this session only",
     "  /corvus help             Show this help message",
     "",
     "Note: Memory approval is terminal-only via `mem review`.",
@@ -113,10 +123,26 @@ function formatInjectionSection(snap: SessionStartStatusSnapshot | null): string
   }
   const lines = [
     `Session-start injection: ${snap.enabled ? "enabled" : "disabled"} (source=${snap.source}, maxChars=${snap.maxChars}, maxItems=${snap.maxItems}, timeoutMs=${snap.timeoutMs}, injectedInSession=${snap.injectedInCurrentSession})`,
+    `Per-turn recall: ${snap.perTurnRecall.enabled ? "enabled" : "disabled"} (source=${snap.perTurnRecall.source}, maxChars=${snap.perTurnRecall.maxChars}, maxItems=${snap.perTurnRecall.maxItems}, timeoutMs=${snap.perTurnRecall.timeoutMs})`,
   ];
   if (snap.source === "override") {
     lines.push(
       `  in-session override active (config.json=${snap.configuredEnabled}; persistent change requires \`corvus install --${snap.enabled ? "session-start-injection" : "no-session-start-injection"}\`)`,
+    );
+  }
+  return lines;
+}
+
+function formatAutoCaptureSection(snap: AutoCaptureStatusSnapshot | null): string[] {
+  if (!snap) {
+    return ["Auto-capture: disabled (configuration unavailable)"];
+  }
+  const lines = [
+    `Auto-capture: ${snap.enabled ? "enabled" : "disabled"} (source=${snap.source}, turns=${snap.dispatchedTurns}, compactions=${snap.dispatchedCompactions})`,
+  ];
+  if (snap.source === "override") {
+    lines.push(
+      `  in-session override active (config.json=${snap.configuredEnabled}; persistent change requires \`corvus install --${snap.enabled ? "auto-capture" : "no-auto-capture"}\`)`,
     );
   }
   return lines;
@@ -153,6 +179,7 @@ async function handleStatus(
   const injSnap = options.injector
     ? options.injector.statusSnapshot(session.harnessSessionId, ctx)
     : null;
+  const captureSnap = options.autoCapture ? options.autoCapture.statusSnapshot() : null;
 
   let ledgerLines: string[];
   let ledgerReachable = false;
@@ -210,10 +237,11 @@ async function handleStatus(
     ...formatSinkSection(sinkSnap, options.disabledReason),
     ...formatBridgeSection(bridgeSnapAfter, options.disabledReason),
     ...formatInjectionSection(injSnap),
+    ...formatAutoCaptureSection(captureSnap),
   ].join("\n");
 
   const sinkLabel = sinkSnap ? (sinkSnap.failed ? "failed" : "ok") : "disabled";
-  const summary = `corvus: ledger=${ledgerReachable ? "reachable" : "unreachable"}, sink=${sinkLabel}, inject=${injSnap?.enabled ? "on" : "off"}`;
+  const summary = `corvus: ledger=${ledgerReachable ? "reachable" : "unreachable"}, sink=${sinkLabel}, inject=${injSnap?.enabled ? "on" : "off"}, capture=${captureSnap?.enabled ? "on" : "off"}`;
   const level = ledgerReachable && !sinkSnap?.failed ? "info" : "warning";
   return emitOutput(host, pi, ctx, content, summary, level, statusBadge);
 }
@@ -253,7 +281,7 @@ async function handleInjectPreview(
   if (!preview.content) {
     const content = [
       ...header,
-      "No active memories matched for this session/project (nothing would be injected).",
+      "No active memories matched for this session/project (only rules block would be injected if enabled).",
     ].join("\n");
     return emitOutput(
       host,
@@ -282,7 +310,7 @@ export function buildCorvusCommand(
 ): OmpCommandDefinition {
   const host = options.host ?? new OmpHost();
   return {
-    description: "Inspect Corvus memory status or toggle/preview session-start memory injection",
+    description: "Inspect Corvus memory status or toggle memory injection and background capture",
     getArgumentCompletions: getCorvusArgumentCompletions,
     async handler(args: string, ctx?: OmpContext): Promise<OmpCommandResult> {
       host.rememberContext(ctx);
@@ -350,6 +378,54 @@ export function buildCorvusCommand(
           ctx,
           content,
           `corvus: unknown subcommand inject ${tokens[1]}`,
+          "warning",
+        );
+      }
+
+      if (sub === "capture") {
+        const action = tokens[1]?.toLowerCase() ?? "status";
+        if (tokens.length > 2) {
+          const content = `Unknown /corvus capture arguments: ${tokens.slice(1).join(" ")}\n\n${formatCorvusUsage()}`;
+          return emitOutput(host, pi, ctx, content, "corvus: unknown capture arguments", "warning");
+        }
+        if (action === "status") {
+          const snap = options.autoCapture ? options.autoCapture.statusSnapshot() : null;
+          const content = formatAutoCaptureSection(snap).join("\n");
+          const summary = snap
+            ? `corvus capture: ${snap.enabled ? "on" : "off"} (source=${snap.source})`
+            : "corvus capture: disabled";
+          return emitOutput(host, pi, ctx, content, summary, "info");
+        }
+        if (action === "on" || action === "off") {
+          if (!options.autoCapture) {
+            const msg = `Cannot toggle auto-capture (${options.disabledReason ?? "extension disabled"}).`;
+            return emitOutput(host, pi, ctx, msg, msg, "warning");
+          }
+          const next = action === "on";
+          options.autoCapture.setEnabledOverride(next);
+          const snap = options.autoCapture.statusSnapshot();
+          const content = [
+            `Auto-capture is now ${next ? "enabled" : "disabled"} for this session (in-session override; persistent config.json=${snap.configuredEnabled} was not modified).`,
+            `Use \`corvus install --${next ? "auto-capture" : "no-auto-capture"}\` to persist across sessions.`,
+            ...formatAutoCaptureSection(snap),
+          ].join("\n");
+          return emitOutput(
+            host,
+            pi,
+            ctx,
+            content,
+            `corvus capture: ${next ? "enabled" : "disabled"} (in-session)`,
+            "info",
+            `corvus: capture:${next ? "on" : "off"}`,
+          );
+        }
+        const content = `Unknown /corvus capture subcommand: ${tokens[1]}\n\n${formatCorvusUsage()}`;
+        return emitOutput(
+          host,
+          pi,
+          ctx,
+          content,
+          `corvus: unknown subcommand capture ${tokens[1]}`,
           "warning",
         );
       }

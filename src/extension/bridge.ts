@@ -17,7 +17,24 @@ import type { FailureReporter } from "./omp.ts";
 
 export const DEFAULT_BRIDGE_AGENT_ID = DEFAULT_AGENT_ID;
 
-export type BridgeOp = "recall" | "remember" | "cite" | "review" | "status" | "session_context";
+export type BridgeOp =
+  | "recall"
+  | "recall_events"
+  | "event_context"
+  | "remember"
+  | "cite"
+  | "review"
+  | "relate"
+  | "graph"
+  | "sources"
+  | "status"
+  | "session_context"
+  | "memory_search"
+  | "prompt_context"
+  | "memory_inspect"
+  | "memory_write"
+  | "extract_turn"
+  | "checkpoint_compact";
 
 export interface BridgeConfig {
   mem: string;

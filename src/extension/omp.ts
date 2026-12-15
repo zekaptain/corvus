@@ -102,13 +102,39 @@ export interface OmpCompactionEntry {
   fromExtension?: boolean;
 }
 
+export interface OmpCompactionPreparation {
+  messagesToSummarize?: OmpMessage[];
+  turnPrefixMessages?: OmpMessage[];
+  previousSummary?: string;
+  [key: string]: unknown;
+}
+
+export interface OmpAssistantMessageResult {
+  content?: OmpContentPart[];
+}
+
+export interface OmpAssistantTextRendererInput {
+  message: OmpMessage;
+  contentIndex: number;
+  text: string;
+  streaming: boolean;
+}
+
+export type OmpAssistantTextRenderer = (input: OmpAssistantTextRendererInput) => string | undefined;
+
 export interface OmpHookPayload {
   type?: string;
   reason?: string;
+  prompt?: string;
+  systemPrompt?: string | string[];
   previousSessionFile?: string;
   targetSessionFile?: string;
   entryId?: string;
   message?: OmpMessage;
+  messages?: OmpMessage[];
+  branchEntries?: OmpSessionEntry[];
+  preparation?: OmpCompactionPreparation;
+  customInstructions?: string;
   toolName?: string;
   toolCallId?: string;
   input?: unknown;
@@ -185,6 +211,7 @@ export interface OmpCommandRegistrar {
 
 export interface OmpExtensionAPI extends OmpToolRegistrar, OmpCommandRegistrar {
   on: (event: string, handler: (payload: OmpHookPayload, ctx: OmpContext) => unknown) => void;
+  registerAssistantTextRenderer?: (renderer: OmpAssistantTextRenderer) => void;
   pi?: {
     VERSION?: string;
   };
@@ -194,6 +221,14 @@ export interface OmpSessionRef {
   harnessSessionId?: string;
   cwd?: string;
   project?: string;
+}
+
+export function isSubagentContext(ctx: OmpContext | undefined): boolean {
+  const agent = ctx?.agent;
+  if (!agent) {
+    return false;
+  }
+  return agent.kind === "sub" || (typeof agent.depth === "number" && agent.depth > 0);
 }
 
 export function projectOf(cwd: string | undefined): string | undefined {

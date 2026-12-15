@@ -767,10 +767,12 @@ await new Promise((r) => setTimeout(r, 120));
   it("supports --flag=value syntax, rejects invalid values, and projects canonical status --json keys", () => {
     const cli = createTestCli();
     const expectedJsonKeys = [
+      "autoCapture",
       "command",
       "files",
       "installed",
       "ok",
+      "perTurnRecall",
       "sessionStart",
       "sessionStartInjection",
       "siblingConflict",
@@ -784,7 +786,7 @@ await new Promise((r) => setTimeout(r, 120));
     assert.equal(absentJson.code, 1);
     assert.deepEqual(Object.keys(JSON.parse(absentJson.stdout)).sort(), expectedJsonKeys);
 
-    // Install using --flag=value syntax
+    // Install using --flag=value syntax including per-turn recall & auto-capture
     const inst = cli([
       "install",
       `--dir=${extDir}`,
@@ -795,8 +797,18 @@ await new Promise((r) => setTimeout(r, 120));
       "--session-start-max-chars=1800",
       "--session-start-max-items=6",
       "--session-start-timeout-ms=900",
+      "--per-turn-recall",
+      "--per-turn-recall-max-chars=1100",
+      "--per-turn-recall-max-items=5",
+      "--per-turn-recall-timeout-ms=450",
+      "--auto-capture",
     ]);
     assert.equal(inst.code, 0, inst.stderr);
+    assert.match(
+      inst.stdout,
+      /perTurnRecall: enabled \(maxChars=1100, maxItems=5, timeoutMs=450\)/,
+    );
+    assert.match(inst.stdout, /autoCapture: enabled/);
 
     const installedJson = cli(["status", `--dir=${extDir}`, "--json"]);
     assert.equal(installedJson.code, 0, installedJson.stdout);
@@ -808,6 +820,32 @@ await new Promise((r) => setTimeout(r, 120));
       maxItems: 6,
       timeoutMs: 900,
     });
+    assert.deepEqual(parsed.perTurnRecall, {
+      enabled: true,
+      maxChars: 1100,
+      maxItems: 5,
+      timeoutMs: 450,
+    });
+    assert.deepEqual(parsed.autoCapture, { enabled: true });
+
+    // Status with differing --no-per-turn-recall or --no-auto-capture reports config.json differs
+    const diffStatus = cli(["status", `--dir=${extDir}`, "--no-auto-capture"]);
+    assert.equal(diffStatus.code, 1);
+    assert.match(diffStatus.stdout, /config\.json\s+differs/);
+
+    // Reinstall disabling per-turn recall and auto-capture updates cleanly
+    const updated = cli([
+      "install",
+      `--dir=${extDir}`,
+      `--mem=${memBin}`,
+      `--home=${homeDir}`,
+      "--port=9612",
+      "--no-per-turn-recall",
+      "--no-auto-capture",
+    ]);
+    assert.equal(updated.code, 0, updated.stderr);
+    assert.match(updated.stdout, /perTurnRecall: disabled/);
+    assert.match(updated.stdout, /autoCapture: disabled/);
 
     // Programmatic uninstallExtension returns structured result without CliIO
     const uninst = uninstallExtension({ dir: extDir });
@@ -823,6 +861,9 @@ await new Promise((r) => setTimeout(r, 120));
       ["install", `--dir=${extDir}`, "--port=0"],
       ["install", `--dir=${extDir}`, "--port=70000"],
       ["install", `--dir=${extDir}`, "--session-start-max-chars=0"],
+      ["install", `--dir=${extDir}`, "--per-turn-recall-max-chars=0"],
+      ["install", `--dir=${extDir}`, "--per-turn-recall-max-items=-1"],
+      ["install", `--dir=${extDir}`, "--per-turn-recall-timeout-ms=abc"],
       ["install", "--dir"],
       ["uninstall", `--dir=${extDir}`, "--json"],
     ]) {
@@ -949,6 +990,12 @@ describe("corvus extension config module", () => {
         sessionStartMaxChars: 2400,
         sessionStartMaxItems: 12,
         sessionStartTimeoutMs: 1500,
+        perTurnRecall: false,
+        perTurnRecallMaxChars: 900,
+        perTurnRecallMaxItems: 4,
+        perTurnRecallTimeoutMs: 300,
+        perTurnRecallMinScore: 0.1,
+        autoCapture: false,
       });
 
       assert.deepEqual(loadExtensionConfig(join(rootDir, "missing.json")).config, envCfg);
@@ -1003,6 +1050,12 @@ describe("corvus extension config module", () => {
         sessionStartMaxChars: 3000,
         sessionStartMaxItems: 5,
         sessionStartTimeoutMs: 900,
+        perTurnRecall: true,
+        perTurnRecallMaxChars: 1200,
+        perTurnRecallMaxItems: 6,
+        perTurnRecallTimeoutMs: 450,
+        perTurnRecallMinScore: 0.25,
+        autoCapture: true,
       },
       "cfg.json",
     );
@@ -1016,6 +1069,12 @@ describe("corvus extension config module", () => {
       sessionStartMaxChars: 3000,
       sessionStartMaxItems: 5,
       sessionStartTimeoutMs: 900,
+      perTurnRecall: true,
+      perTurnRecallMaxChars: 1200,
+      perTurnRecallMaxItems: 6,
+      perTurnRecallTimeoutMs: 450,
+      perTurnRecallMinScore: 0.25,
+      autoCapture: true,
     });
 
     const serialized = serializeExtensionConfig({
@@ -1028,6 +1087,11 @@ describe("corvus extension config module", () => {
       sessionStartMaxChars: 1500,
       sessionStartMaxItems: 7,
       sessionStartTimeoutMs: 1200,
+      perTurnRecall: true,
+      perTurnRecallMaxChars: 800,
+      perTurnRecallMaxItems: 3,
+      perTurnRecallTimeoutMs: 250,
+      autoCapture: true,
     });
     assert.equal(serialized.toString("utf8").endsWith("\n"), true);
     assert.deepEqual(parseInstalledConfig(JSON.parse(serialized.toString("utf8"))), {
@@ -1040,6 +1104,16 @@ describe("corvus extension config module", () => {
         maxChars: 1500,
         maxItems: 7,
         timeoutMs: 1200,
+      },
+      perTurnRecall: {
+        enabled: true,
+        maxChars: 800,
+        maxItems: 3,
+        timeoutMs: 250,
+        minScore: 0.1,
+      },
+      autoCapture: {
+        enabled: true,
       },
     });
     for (const invalid of [null, [], "str", 42]) {

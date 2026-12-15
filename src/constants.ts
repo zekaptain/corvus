@@ -17,6 +17,8 @@ export const EXTENSION_SOURCE_FILES = [
   "sink.ts",
   "config.ts",
   "bridge.ts",
+  "citations.ts",
+  "auto-capture.ts",
   "tools.ts",
   "session-start.ts",
   "commands.ts",
@@ -30,6 +32,11 @@ export const MANAGED_FILES = [
 ] as const;
 
 export {
+  DEFAULT_AUTO_CAPTURE,
+  DEFAULT_PER_TURN_RECALL,
+  DEFAULT_PER_TURN_RECALL_MAX_CHARS,
+  DEFAULT_PER_TURN_RECALL_MAX_ITEMS,
+  DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
   DEFAULT_SESSION_START_INJECTION,
   DEFAULT_SESSION_START_MAX_CHARS,
   DEFAULT_SESSION_START_MAX_ITEMS,

@@ -1,26 +1,51 @@
 /**
- * Opt-in session-start memory injection via omp's `before_agent_start` hook.
+ * Session-start memory rules + active memories and gated per-turn auto-recall
+ * via omp's `before_agent_start` hook.
  *
- * Strictly adheres to MEM-41 probe findings and the Phase 1 bridge contract:
- * - Off by default (`sessionStartInjection: false`), overridable by `CORVUS_SESSION_START_INJECTION`.
- * - Injects via `{ message: { customType: "corvus-memory", content, display: false, attribution: "agent" } }`
+ * - Once per `(sessionId, compactionEpoch)`: injects `# Corvus Memory` usage/citation rules
+ *   plus bounded active memories formatted with 8-char IDs (`[mem:<8-char>]`), feeding shown
+ *   IDs into `CitationTracker` and `shownInEpoch`.
+ * - On subsequent main-session turns in the same epoch (when per-turn recall is enabled):
+ *   gates on `prompt.length >= 16`, non-slash, `reason !== "revive"`, and non-subagent, then
+ *   calls `prompt_context` with a tight fail-open timeout (default 300 ms), deduplicating
+ *   against `shownInEpoch` and feeding returned IDs into `CitationTracker`.
+ * - Injects strictly via `{ message: { customType: "corvus-memory", content, display: false, attribution: "agent" } }`
  *   without ever reading or mutating `payload.systemPrompt`.
- * - Deduplicates per `(sessionId, compactionEpoch)` in memory AND inspects active branch entries
- *   strictly after the latest `compaction` entry so resume, fork, branch, and compaction work cleanly.
- * - Enforces tight timeout and fails open, reporting bridge failures at most once.
  */
 
 import type { BridgePort } from "./bridge.ts";
-import { type SessionStartConfig, parseSessionStartEnvOverride } from "./config.ts";
+import { type CitationTracker, shortCitationId } from "./citations.ts";
+import {
+  DEFAULT_PER_TURN_RECALL_CONFIG,
+  type PerTurnRecallConfig,
+  type SessionStartConfig,
+  parsePerTurnRecallEnvOverride,
+  parseSessionStartEnvOverride,
+} from "./config.ts";
 import {
   type FailureReporter,
   type OmpContext,
+  type OmpHookPayload,
+  isSubagentContext,
   readBranchEntries,
   readSessionId,
   readSessionRef,
 } from "./omp.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
+export const MIN_PER_TURN_PROMPT_CHARS = 16;
+
+export const CORVUS_MEMORY_RULES = [
+  "# Corvus Memory",
+  "- Tools: `memory_search` (memories, graph, past sessions), `memory_inspect` (sources/events/graph/status), `memory_write` (store memories/relations or batch `items`), `memory_review` (retire/quarantine/confirm/flag_contradiction; never approve).",
+  "- Cite relied-upon memories inline as `[[mem:<id>]]` and past events as `[[ev:<id>]]` using the shown 8-char ID or full UUID (auto-recorded and stripped before display).",
+  "- Store durable user preferences, decisions, environment facts, and corrections with `memory_write`.",
+].join("\n");
+
+const RULES_MIN_BUDGET_HEADROOM = 100;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BRACKET_UUID_RE =
+  /\[[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}([0-9a-f]{8})\]/gi;
 
 interface SessionContextResult {
   degraded?: boolean;
@@ -59,20 +84,96 @@ export type SessionStartPreviewResult =
       status: SessionStartStatusSnapshot;
     };
 
-const SAMPLE_UUID = "00000000-0000-0000-0000-000000000000";
-
-function formatCitationFooter(retrievalId: string): string {
-  return `\n\n[retrieval_id: ${retrievalId} — cite relied-upon memory IDs with cite]`;
+export interface PerTurnRecallStatusSnapshot {
+  enabled: boolean;
+  source: "override" | "env" | "config";
+  maxChars: number;
+  maxItems: number;
+  timeoutMs: number;
+  minScore: number;
+  configuredEnabled: boolean;
+  envOverride: boolean | null;
 }
 
-const RESERVED_FOOTER_CHARS = formatCitationFooter(SAMPLE_UUID).length;
+export interface SessionStartStatusSnapshot {
+  enabled: boolean;
+  source: "override" | "env" | "config";
+  maxChars: number;
+  maxItems: number;
+  timeoutMs: number;
+  injectedInCurrentSession: boolean;
+  configuredEnabled: boolean;
+  envOverride: boolean | null;
+  sessionOverride: boolean | null;
+  perTurnRecall: PerTurnRecallStatusSnapshot;
+}
+
+export interface SessionStartInjectorOptions {
+  perTurnRecall?: PerTurnRecallConfig;
+  citations?: CitationTracker;
+}
 
 function computeBridgeMaxChars(configuredMaxChars: number): number {
   const maxChars = Math.max(1, Math.floor(configuredMaxChars));
-  if (maxChars > RESERVED_FOOTER_CHARS + 32) {
-    return maxChars - RESERVED_FOOTER_CHARS;
+  const rulesReserve = CORVUS_MEMORY_RULES.length + 2;
+  if (maxChars > rulesReserve + RULES_MIN_BUDGET_HEADROOM) {
+    return maxChars - rulesReserve;
   }
   return maxChars;
+}
+
+function shortenMemoryIdsInText(text: string): string {
+  return text.replace(
+    BRACKET_UUID_RE,
+    (_match, shortId: string) => `[mem:${shortId.toLowerCase()}]`,
+  );
+}
+
+function renderActiveMemoriesText(data: SessionContextResult): string {
+  if (Array.isArray(data.items) && data.items.length > 0) {
+    const structuredLines: string[] = [];
+    for (const item of data.items) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      if (item.injected === false) {
+        continue;
+      }
+      const mid = typeof item.memory_id === "string" ? item.memory_id.trim() : "";
+      const content = typeof item.content === "string" ? item.content.trim() : "";
+      const scope = typeof item.scope === "string" ? item.scope.trim() : "";
+      const type = typeof item.type === "string" ? item.type.trim() : "";
+      if (!mid || !content || !scope || !type) {
+        structuredLines.length = 0;
+        break;
+      }
+      const shortId = UUID_RE.test(mid) ? `mem:${shortCitationId(mid)}` : mid;
+      const singleLine = content.replace(/\s+/g, " ");
+      structuredLines.push(`- [${shortId}] (${scope}/${type}) ${singleLine}`);
+    }
+    if (structuredLines.length > 0) {
+      return ["# Active memories", ...structuredLines].join("\n");
+    }
+  }
+  const raw = typeof data.text === "string" ? data.text.trimEnd() : "";
+  return raw ? shortenMemoryIdsInText(raw) : "";
+}
+
+function extractShownMemoryIds(data: SessionContextResult): string[] {
+  if (!Array.isArray(data.items)) {
+    return [];
+  }
+  const ids: string[] = [];
+  for (const item of data.items) {
+    if (!item || typeof item !== "object" || item.injected === false) {
+      continue;
+    }
+    const mid = typeof item.memory_id === "string" ? item.memory_id.trim() : "";
+    if (mid) {
+      ids.push(mid);
+    }
+  }
+  return ids;
 }
 
 function trimLinesToBudget(text: string, budget: number): string {
@@ -110,69 +211,65 @@ function trimToMaxChars(text: string, maxChars: number): string {
   return text.slice(0, maxChars);
 }
 
-function composeInjectedContent(
-  rawText: string,
-  retrievalId: string | null | undefined,
+function composeSessionStartContent(
+  memoriesText: string,
   configuredMaxChars: number,
+  options: { includeRulesWhenEmpty?: boolean } = {},
 ): string | null {
   const maxChars = Math.max(1, Math.floor(configuredMaxChars));
-  const text = rawText.trimEnd();
-  if (!text) {
+  const cleanMemories = memoriesText.trimEnd();
+
+  if (!cleanMemories) {
+    if (options.includeRulesWhenEmpty && CORVUS_MEMORY_RULES.length <= maxChars) {
+      return CORVUS_MEMORY_RULES;
+    }
     return null;
   }
 
-  const cleanRetrievalId = typeof retrievalId === "string" ? retrievalId.trim() : "";
-  if (!cleanRetrievalId) {
-    const out = trimToMaxChars(text, maxChars);
-    return out || null;
-  }
-
-  const footer = formatCitationFooter(cleanRetrievalId);
-  if (text.length + footer.length <= maxChars) {
-    return `${text}${footer}`;
-  }
-
-  if (footer.length < maxChars) {
-    const availableForText = maxChars - footer.length;
-    const trimmed = trimLinesToBudget(text, availableForText);
-    if (trimmed && (trimmed.includes("\n") || !text.startsWith("# "))) {
-      return `${trimmed}${footer}`;
+  const rulesPrefix = `${CORVUS_MEMORY_RULES}\n\n`;
+  if (maxChars > rulesPrefix.length + RULES_MIN_BUDGET_HEADROOM) {
+    const budgetForMemories = maxChars - rulesPrefix.length;
+    const trimmedMemories = trimLinesToBudget(cleanMemories, budgetForMemories);
+    if (trimmedMemories && (trimmedMemories.includes("\n") || !cleanMemories.startsWith("# "))) {
+      return `${rulesPrefix}${trimmedMemories}`;
     }
   }
 
-  const withoutFooter = trimToMaxChars(text, maxChars);
-  return withoutFooter || null;
-}
-
-export interface SessionStartStatusSnapshot {
-  enabled: boolean;
-  source: "override" | "env" | "config";
-  maxChars: number;
-  maxItems: number;
-  timeoutMs: number;
-  injectedInCurrentSession: boolean;
-  configuredEnabled: boolean;
-  envOverride: boolean | null;
-  sessionOverride: boolean | null;
+  const withoutRules = trimToMaxChars(cleanMemories, maxChars);
+  return withoutRules || null;
 }
 
 export class SessionStartInjector {
   private readonly bridge: BridgePort;
   private readonly config: SessionStartConfig;
+  private readonly perTurnConfig: PerTurnRecallConfig;
+  private readonly citations?: CitationTracker;
   private readonly report: FailureReporter;
   private readonly attemptedEpochs = new Set<string>();
   private readonly injectedSessions = new Set<string>();
+  private readonly shownInEpoch = new Map<string, Set<string>>();
   private enabledOverride: boolean | null = null;
   private reported = false;
 
-  constructor(bridge: BridgePort, config: SessionStartConfig, report: FailureReporter) {
+  constructor(
+    bridge: BridgePort,
+    config: SessionStartConfig,
+    report: FailureReporter,
+    options: SessionStartInjectorOptions = {},
+  ) {
     this.bridge = bridge;
     this.config = config;
+    this.perTurnConfig = options.perTurnRecall ?? { ...DEFAULT_PER_TURN_RECALL_CONFIG };
+    this.citations = options.citations;
     this.report = report;
   }
 
   getConfig(): SessionStartConfig {
     return { ...this.config };
+  }
+
+  getPerTurnConfig(): PerTurnRecallConfig {
+    return { ...this.perTurnConfig };
   }
 
   setEnabledOverride(enabled: boolean | null): void {
@@ -188,6 +285,45 @@ export class SessionStartInjector {
       return { enabled: env, source: "env" };
     }
     return { enabled: this.config.enabled, source: "config" };
+  }
+
+  effectivePerTurnState(): { enabled: boolean; source: "override" | "env" | "config" } {
+    if (this.enabledOverride === false) {
+      return { enabled: false, source: "override" };
+    }
+    const env = parsePerTurnRecallEnvOverride();
+    if (env !== undefined) {
+      return { enabled: env, source: "env" };
+    }
+    return { enabled: this.perTurnConfig.enabled, source: "config" };
+  }
+
+  private recordShownInEpoch(dedupeKey: string, memoryIds: string[]): void {
+    if (memoryIds.length === 0) {
+      return;
+    }
+    let set = this.shownInEpoch.get(dedupeKey);
+    if (!set) {
+      set = new Set<string>();
+      this.shownInEpoch.set(dedupeKey, set);
+    }
+    for (const id of memoryIds) {
+      set.add(id.toLowerCase());
+    }
+  }
+
+  private getExcludedUuidsForEpoch(dedupeKey: string): string[] {
+    const set = this.shownInEpoch.get(dedupeKey);
+    if (!set || set.size === 0) {
+      return [];
+    }
+    const out: string[] = [];
+    for (const id of set) {
+      if (UUID_RE.test(id)) {
+        out.push(id);
+      }
+    }
+    return out;
   }
 
   private inspectBranchState(ctx: OmpContext | undefined): {
@@ -208,10 +344,16 @@ export class SessionStartInjector {
         : "root";
     const entriesAfterCompaction =
       lastCompactionIdx >= 0 ? entries.slice(lastCompactionIdx + 1) : entries;
-    const alreadyInjectedOnBranch = entriesAfterCompaction.some(
-      (entry) =>
-        entry?.type === "custom_message" && entry?.customType === CORVUS_MEMORY_CUSTOM_TYPE,
-    );
+    const alreadyInjectedOnBranch = entriesAfterCompaction.some((entry) => {
+      if (entry?.type !== "custom_message" || entry?.customType !== CORVUS_MEMORY_CUSTOM_TYPE) {
+        return false;
+      }
+      const rawContent = entry.message?.content;
+      if (typeof rawContent === "string" && rawContent.startsWith("# Relevant memories")) {
+        return false;
+      }
+      return true;
+    });
     return { compactionEpoch, alreadyInjectedOnBranch };
   }
 
@@ -235,14 +377,41 @@ export class SessionStartInjector {
     );
   }
 
+  private fetchPromptContext(
+    sessionId: string,
+    query: string,
+    excludeMemoryIds: string[],
+    ctx: OmpContext | undefined,
+  ) {
+    const { cwd, project } = readSessionRef(ctx);
+    const args: Record<string, unknown> = {
+      query,
+      min_score: this.perTurnConfig.minScore,
+      max_items: this.perTurnConfig.maxItems,
+      max_chars: this.perTurnConfig.maxChars,
+    };
+    if (excludeMemoryIds.length > 0) {
+      args.exclude_memory_ids = excludeMemoryIds;
+    }
+    return this.bridge.call<SessionContextResult>(
+      "prompt_context",
+      {
+        harnessSessionId: sessionId,
+        cwd,
+        project,
+      },
+      args,
+      {
+        timeoutMs: this.perTurnConfig.timeoutMs,
+      },
+    );
+  }
+
   statusSnapshot(sessionId?: string, ctx?: OmpContext): SessionStartStatusSnapshot {
     const env = parseSessionStartEnvOverride();
-    const effective =
-      this.enabledOverride !== null
-        ? { enabled: this.enabledOverride, source: "override" as const }
-        : env !== undefined
-          ? { enabled: env, source: "env" as const }
-          : { enabled: this.config.enabled, source: "config" as const };
+    const effective = this.effectiveEnabledState();
+    const perTurnEnv = parsePerTurnRecallEnvOverride();
+    const perTurnEff = this.effectivePerTurnState();
     const cleanSid =
       typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : undefined;
     let injectedInCurrentSession = cleanSid ? this.injectedSessions.has(cleanSid) : false;
@@ -259,6 +428,16 @@ export class SessionStartInjector {
       configuredEnabled: this.config.enabled,
       envOverride: env ?? null,
       sessionOverride: this.enabledOverride,
+      perTurnRecall: {
+        enabled: perTurnEff.enabled,
+        source: perTurnEff.source,
+        maxChars: this.perTurnConfig.maxChars,
+        maxItems: this.perTurnConfig.maxItems,
+        timeoutMs: this.perTurnConfig.timeoutMs,
+        minScore: this.perTurnConfig.minScore,
+        configuredEnabled: this.perTurnConfig.enabled,
+        envOverride: perTurnEnv ?? null,
+      },
     };
   }
 
@@ -300,8 +479,10 @@ export class SessionStartInjector {
     const retrievalId = data.retrieval_id ?? null;
     const shownCount = typeof data.shown_count === "number" ? data.shown_count : 0;
     const notShownCount = typeof data.not_shown_count === "number" ? data.not_shown_count : 0;
-    const rawText = typeof data.text === "string" ? data.text : "";
-    const content = composeInjectedContent(rawText, retrievalId, this.config.maxChars);
+    const memoriesText = renderActiveMemoriesText(data);
+    const content = composeSessionStartContent(memoriesText, this.config.maxChars, {
+      includeRulesWhenEmpty: false,
+    });
 
     return {
       kind: "ok",
@@ -326,10 +507,68 @@ export class SessionStartInjector {
     }
   }
 
+  private async handlePerTurnRecall(
+    sessionId: string,
+    dedupeKey: string,
+    ctx: OmpContext | undefined,
+    payload: OmpHookPayload | undefined,
+  ): Promise<SessionStartInjectionResult | undefined> {
+    if (!this.effectivePerTurnState().enabled) {
+      return undefined;
+    }
+    if (isSubagentContext(ctx)) {
+      return undefined;
+    }
+    if (payload?.reason === "revive") {
+      return undefined;
+    }
+    const rawPrompt = typeof payload?.prompt === "string" ? payload.prompt.trim() : "";
+    if (rawPrompt.length < MIN_PER_TURN_PROMPT_CHARS || rawPrompt.startsWith("/")) {
+      return undefined;
+    }
+
+    try {
+      const exclude = this.getExcludedUuidsForEpoch(dedupeKey);
+      const res = await this.fetchPromptContext(sessionId, rawPrompt, exclude, ctx);
+      if (!res.ok) {
+        return undefined;
+      }
+      const data = res.result;
+      if (!data || data.degraded || typeof data.text !== "string") {
+        return undefined;
+      }
+      const trimmed = trimToMaxChars(data.text.trimEnd(), this.perTurnConfig.maxChars);
+      if (!trimmed) {
+        return undefined;
+      }
+
+      const shownIds = extractShownMemoryIds(data);
+      this.recordShownInEpoch(dedupeKey, shownIds);
+      if (this.citations && typeof data.retrieval_id === "string" && data.retrieval_id.trim()) {
+        this.citations.recordRetrieval(sessionId, data.retrieval_id, { memoryIds: shownIds });
+      }
+
+      return {
+        message: {
+          customType: CORVUS_MEMORY_CUSTOM_TYPE,
+          content: trimmed,
+          display: false,
+          attribution: "agent",
+        },
+      };
+    } catch {
+      // Per-turn auto-recall always fails open.
+      return undefined;
+    }
+  }
+
   async handleBeforeAgentStart(
     ctx: OmpContext | undefined,
+    payload?: OmpHookPayload,
   ): Promise<SessionStartInjectionResult | undefined> {
-    if (!this.effectiveEnabledState().enabled) {
+    const sessionStartEnabled = this.effectiveEnabledState().enabled;
+    const perTurnEnabled = this.effectivePerTurnState().enabled;
+    if (!sessionStartEnabled && !perTurnEnabled) {
       return undefined;
     }
 
@@ -342,13 +581,17 @@ export class SessionStartInjector {
     const dedupeKey = `${sessionId}:${compactionEpoch}`;
 
     if (this.attemptedEpochs.has(dedupeKey)) {
-      return undefined;
+      return this.handlePerTurnRecall(sessionId, dedupeKey, ctx, payload);
     }
 
     if (alreadyInjectedOnBranch) {
       this.attemptedEpochs.add(dedupeKey);
       this.injectedSessions.add(sessionId);
-      return undefined;
+      return this.handlePerTurnRecall(sessionId, dedupeKey, ctx, payload);
+    }
+
+    if (!sessionStartEnabled) {
+      return this.handlePerTurnRecall(sessionId, dedupeKey, ctx, payload);
     }
 
     try {
@@ -372,17 +615,18 @@ export class SessionStartInjector {
         return undefined;
       }
 
-      if (typeof data.text !== "string") {
+      const memoriesText = renderActiveMemoriesText(data);
+      const finalContent = composeSessionStartContent(memoriesText, this.config.maxChars, {
+        includeRulesWhenEmpty: true,
+      });
+      if (!finalContent) {
         return undefined;
       }
 
-      const finalContent = composeInjectedContent(
-        data.text,
-        data.retrieval_id,
-        this.config.maxChars,
-      );
-      if (!finalContent) {
-        return undefined;
+      const shownIds = extractShownMemoryIds(data);
+      this.recordShownInEpoch(dedupeKey, shownIds);
+      if (this.citations && typeof data.retrieval_id === "string" && data.retrieval_id.trim()) {
+        this.citations.recordRetrieval(sessionId, data.retrieval_id, { memoryIds: shownIds });
       }
 
       this.injectedSessions.add(sessionId);
