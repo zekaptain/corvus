@@ -247,7 +247,11 @@ const WRITE_ITEM_PROPERTIES: Record<string, unknown> = {
     ...RELATION_SCHEMA,
     description: "Optional typed relation triple stored as a fact memory.",
   },
-  scope: { type: "string", description: "Target scope (defaults to current project or global)." },
+  scope: {
+    type: "string",
+    description:
+      "Target scope: omit for current project (repo-specific), 'stack:<name>' (e.g. 'stack:python', 'stack:typescript', 'stack:marimo') for cross-repo language/framework rules, or 'global' only for stack-agnostic preferences.",
+  },
   key: { type: "string", description: "Optional stable key for superseding updates." },
   confidence: { type: "number", minimum: 0, maximum: 1, default: 0.7 },
   importance: { type: "number", minimum: 0, maximum: 1, default: 0.5 },
@@ -350,7 +354,8 @@ export function createMemoryTools(
           scopes: {
             type: "array",
             items: { type: "string" },
-            description: "Optional scopes (defaults to current project + global).",
+            description:
+              "Optional scopes (defaults to current project, stack:*, and global for queries; current project, detected workspace stack:* scopes, and global when query is empty).",
           },
           types: {
             type: "array",

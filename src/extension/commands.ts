@@ -20,7 +20,11 @@ import {
   OmpHost,
   readSessionRef,
 } from "./omp.ts";
-import type { SessionStartInjector, SessionStartStatusSnapshot } from "./session-start.ts";
+import type {
+  PerTurnPreviewResult,
+  SessionStartInjector,
+  SessionStartStatusSnapshot,
+} from "./session-start.ts";
 import type { RecordSink, SinkStatusSnapshot } from "./sink.ts";
 
 export const CORVUS_COMMAND_NAME = "corvus";
@@ -45,7 +49,10 @@ const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
   },
   { value: "inject on", label: "inject on — Enable memory injection for this session" },
   { value: "inject off", label: "inject off — Disable memory injection for this session" },
-  { value: "inject preview", label: "inject preview — Preview bounded session-start memories" },
+  {
+    value: "inject preview",
+    label: "inject preview [query] — Preview session-start & optional per-turn recall",
+  },
   { value: "capture status", label: "capture status — Show background auto-capture status" },
   { value: "capture on", label: "capture on — Enable background auto-capture for this session" },
   { value: "capture off", label: "capture off — Disable background auto-capture for this session" },
@@ -68,7 +75,7 @@ export function formatCorvusUsage(): string {
     "  /corvus inject status    Show session-start injection and per-turn recall state",
     "  /corvus inject on        Enable memory injection for this session only",
     "  /corvus inject off       Disable memory injection for this session only",
-    "  /corvus inject preview   Preview the bounded active-memory block for this session",
+    "  /corvus inject preview [query]  Preview session-start memories, stack scopes, and optional per-turn recall",
     "  /corvus capture status   Show background auto-capture state",
     "  /corvus capture on       Enable background auto-capture for this session only",
     "  /corvus capture off      Disable background auto-capture for this session only",
@@ -246,11 +253,34 @@ async function handleStatus(
   return emitOutput(host, pi, ctx, content, summary, level, statusBadge);
 }
 
+function formatPerTurnPreviewSection(
+  perTurn: PerTurnPreviewResult,
+  status: SessionStartStatusSnapshot,
+): string[] {
+  const ptCfg = status.perTurnRecall;
+  const heading = `=== Per-turn recall preview (query=${JSON.stringify(perTurn.query)}, min_score=${ptCfg.minScore}, max_items=${ptCfg.maxItems}, max_chars=${ptCfg.maxChars}) ===`;
+  if (perTurn.kind === "error") {
+    return [heading, `Per-turn recall preview failed (${perTurn.code}: ${perTurn.message}).`];
+  }
+  if (perTurn.kind === "degraded") {
+    return [
+      heading,
+      `Per-turn recall preview unavailable: memory ledger unreachable (${perTurn.reason}).`,
+    ];
+  }
+  const meta = `retrieval_id=${perTurn.retrievalId ?? "none"} shown_count=${perTurn.shownCount} not_shown_count=${perTurn.notShownCount} char_count=${perTurn.content ? perTurn.content.length : 0}/${perTurn.maxChars}`;
+  if (!perTurn.content) {
+    return [heading, meta, `No additional memories matched above min_score=${ptCfg.minScore}.`];
+  }
+  return [heading, meta, "---", perTurn.content];
+}
+
 async function handleInjectPreview(
   host: OmpHost,
   pi: OmpCommandRegistrar,
   ctx: OmpContext | undefined,
   options: CommandRegistrationOptions,
+  query?: string,
 ): Promise<OmpCommandResult> {
   if (!options.injector) {
     const reason = options.disabledReason ?? "memory bridge is disabled";
@@ -258,7 +288,7 @@ async function handleInjectPreview(
     return emitOutput(host, pi, ctx, msg, msg, "warning");
   }
 
-  const preview = await options.injector.preview(ctx);
+  const preview = await options.injector.preview(ctx, query ? { query } : undefined);
   if (preview.kind === "no_session") {
     const msg =
       "Session-start injection preview unavailable (missing active session id from sessionManager).";
@@ -278,30 +308,46 @@ async function handleInjectPreview(
     `retrieval_id=${preview.retrievalId ?? "none"} shown_count=${preview.shownCount} not_shown_count=${preview.notShownCount} char_count=${preview.content ? preview.content.length : 0}/${preview.maxChars}`,
   ];
 
-  if (!preview.content) {
-    const content = [
-      ...header,
-      "No active memories matched for this session/project (only rules block would be injected if enabled).",
-    ].join("\n");
-    return emitOutput(
-      host,
-      pi,
-      ctx,
-      content,
-      `corvus inject preview: 0 memories (${preview.notShownCount} not shown)`,
-      "info",
-    );
+  if (preview.scopes !== undefined || preview.detectedStacks !== undefined) {
+    const scopesStr =
+      preview.scopes && preview.scopes.length > 0 ? preview.scopes.join(", ") : "none";
+    const stacksStr =
+      preview.detectedStacks && preview.detectedStacks.length > 0
+        ? preview.detectedStacks.join(", ")
+        : "none";
+    header.push(`scopes=${scopesStr} (detected_stacks=${stacksStr})`);
+  }
+  if (preview.skippedStackCount !== undefined) {
+    const skippedNames =
+      preview.skippedStacks && preview.skippedStacks.length > 0
+        ? ` (${preview.skippedStacks.join(", ")})`
+        : "";
+    header.push(`skipped_stack_memories=${preview.skippedStackCount}${skippedNames}`);
   }
 
-  const content = [...header, "---", preview.content].join("\n");
-  return emitOutput(
-    host,
-    pi,
-    ctx,
-    content,
-    `corvus inject preview: ${preview.shownCount} shown, ${preview.notShownCount} overflow (${preview.content.length}/${preview.maxChars} chars)`,
-    "info",
-  );
+  const bodyLines = preview.content
+    ? [...header, "---", preview.content]
+    : [
+        ...header,
+        "No active memories matched for this session/project (only rules block would be injected if enabled).",
+      ];
+
+  const baseSummary = preview.content
+    ? `corvus inject preview: ${preview.shownCount} shown, ${preview.notShownCount} overflow (${preview.content.length}/${preview.maxChars} chars)`
+    : `corvus inject preview: 0 memories (${preview.notShownCount} not shown)`;
+
+  if (preview.perTurn) {
+    const perTurnLines = formatPerTurnPreviewSection(preview.perTurn, preview.status);
+    const content = [...bodyLines, "", ...perTurnLines].join("\n");
+    const ptSuffix =
+      preview.perTurn.kind === "ok"
+        ? `; per-turn: ${preview.perTurn.shownCount} shown`
+        : `; per-turn: ${preview.perTurn.kind}`;
+    const level = preview.perTurn.kind === "ok" ? "info" : "warning";
+    return emitOutput(host, pi, ctx, content, `${baseSummary}${ptSuffix}`, level);
+  }
+
+  return emitOutput(host, pi, ctx, bodyLines.join("\n"), baseSummary, "info");
 }
 
 export function buildCorvusCommand(
@@ -329,6 +375,10 @@ export function buildCorvusCommand(
 
       if (sub === "inject") {
         const action = tokens[1]?.toLowerCase() ?? "status";
+        if (action === "preview") {
+          const query = tokens.length > 2 ? tokens.slice(2).join(" ") : undefined;
+          return handleInjectPreview(host, pi, ctx, options, query);
+        }
         if (tokens.length > 2) {
           const content = `Unknown /corvus inject arguments: ${tokens.slice(1).join(" ")}\n\n${formatCorvusUsage()}`;
           return emitOutput(host, pi, ctx, content, "corvus: unknown inject arguments", "warning");
@@ -367,9 +417,6 @@ export function buildCorvusCommand(
             "info",
             `corvus: inject:${next ? "on" : "off"}`,
           );
-        }
-        if (action === "preview") {
-          return handleInjectPreview(host, pi, ctx, options);
         }
         const content = `Unknown /corvus inject subcommand: ${tokens[1]}\n\n${formatCorvusUsage()}`;
         return emitOutput(

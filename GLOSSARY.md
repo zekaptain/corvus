@@ -23,11 +23,11 @@ The persistent request-response channel to `mem bridge` serving the 4 consolidat
 _Avoid_: RPC client, memory server, transport
 
 **Session-Start Injection**:
-The opt-in delivery of `# Corvus Memory` rules and bounded active memories into an omp session before agent execution, at most once per session and Compaction Epoch.
+The opt-in delivery of `# Corvus Memory` rules and bounded active memories (filtered to the current project, detected workspace `stack:<name>` scopes, and `global`) into an omp session before agent execution, at most once per session and Compaction Epoch.
 _Avoid_: prompt injection, context preload
 
 **Per-Turn Auto-Recall**:
-The opt-in, gated `prompt_context` lookup on subsequent main-session turns that injects compact relevant memories not yet shown in the current Compaction Epoch within a tight fail-open timeout.
+The opt-in, gated `prompt_context` lookup on subsequent main-session turns that injects compact relevant memories (including cross-stack `stack:*` matches when relevant to the prompt) not yet shown in the current Compaction Epoch within a tight fail-open timeout.
 _Avoid_: prompt stuffing, continuous retrieval
 
 **Inline Auto-Citation**:

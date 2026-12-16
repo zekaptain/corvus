@@ -12,10 +12,12 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
   human-only via `mem review`).
 - **Session-start injection, gated per-turn auto-recall, and inline auto-citations**:
   - Opt-in Session-Start Injection delivers `# Corvus Memory` rules and bounded active memories
-    with 8-char `[mem:<8-char>]` IDs once per `(sessionId, compactionEpoch)`.
-  - Opt-in gated per-turn recall (`prompt_context`) injects compact relevant memories on subsequent
-    main-session prompts (`>= 16` chars, non-slash, non-revive) while deduplicating IDs already
-    shown in the current compaction epoch.
+    filtered to the current project, detected workspace `stack:<name>` scopes, and `global`, with
+    8-char `[mem:<8-char>]` IDs once per `(sessionId, compactionEpoch)`.
+  - Opt-in gated per-turn recall (`prompt_context`) injects compact relevant memories (including
+    cross-stack `stack:*` matches when the prompt mentions them) on subsequent main-session prompts
+    (`>= 16` chars, non-slash, non-revive) while deduplicating IDs already shown in the current
+    compaction epoch.
   - Inline `[[mem:<8-char-id>]]` and `[[ev:<8-char-id>]]` citations are hidden during streaming
     (`registerAssistantTextRenderer`), stripped before persistence (`assistant_message`), and
     auto-recorded via non-blocking `cite` on `turn_end` bound to the answer event.
@@ -23,7 +25,7 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
   - Opt-in background capture dispatches `extract_turn` on main-session user messages and
     `checkpoint_compact` on compaction (`session_before_compact` / `session.compacting`) without
     blocking omp hooks.
-  - Registers `/corvus status`, `/corvus inject [status|on|off|preview]`,
+  - Registers `/corvus status`, `/corvus inject [status|on|off|preview [query]]`,
     `/corvus capture [status|on|off]`, and `/corvus help`.
 - **Installer CLI** (`src/cli/`): Safely installs, checks status of, and uninstalls the managed
   extension directory under omp's extensions folder (`~/.omp/agent/extensions/corvus` by default,
