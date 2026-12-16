@@ -311,6 +311,13 @@ export function readBranchEntries(ctx: OmpContext | undefined): OmpSessionEntry[
   return [];
 }
 
+export function stringListOrUndefined(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  return value.filter((item): item is string => typeof item === "string");
+}
+
 export function readHeaderTimestamp(ctx: OmpContext | undefined): string | number | undefined {
   try {
     return ctx?.sessionManager?.getHeader?.()?.timestamp;

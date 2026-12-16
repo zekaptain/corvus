@@ -74,6 +74,7 @@ function makeOkContextBridge(
     items?: Array<Record<string, unknown>>;
     shownCount?: number;
     notShownCount?: number;
+    extraResult?: Record<string, unknown>;
     promptHandler?: InMemoryBridgeResponder;
   } = {},
 ): InMemoryBridge {
@@ -112,6 +113,7 @@ function makeOkContextBridge(
           not_shown_count: opts.notShownCount ?? 0,
           char_count: memoriesText.length,
           max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
+          ...(opts.extraResult ?? {}),
         },
       }),
       ...(opts.promptHandler ? { prompt_context: opts.promptHandler } : {}),
@@ -760,75 +762,48 @@ describe("Session-start injection and gated per-turn auto-recall", () => {
     assert.match(CORVUS_MEMORY_RULES, /`global`/);
 
     const perTurnRetId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
-    const bridge = new InMemoryBridge({
-      handlers: {
-        session_context: ({ args }) => ({
-          ok: true,
-          result: {
-            degraded: false,
-            retrieval_id: DEFAULT_RETRIEVAL_ID,
-            strategy: "session_start_v1",
-            scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
-            detected_stacks: ["stack:bun", "stack:typescript"],
-            skipped_stack_count: 3,
-            skipped_stacks: ["stack:marimo", "stack:python"],
-            text: DEFAULT_MEMORIES_TEXT,
-            items: [
-              {
-                memory_id: MEM_UUID_1,
-                scope: "corvus",
-                type: "decision",
-                content: "Always keep capture hooks strictly synchronous",
-              },
-              {
-                memory_id: MEM_UUID_2,
-                scope: "global",
-                type: "preference",
-                content: "Prefer concise NDJSON bridge envelopes",
-              },
-            ],
-            shown_count: 2,
-            not_shown_count: 0,
-            char_count: DEFAULT_MEMORIES_TEXT.length,
-            max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
-          },
-        }),
-        prompt_context: ({ args }) => {
-          if (args.query === "degraded query") {
-            return { ok: true, result: { degraded: true, reason: "offline" } };
-          }
-          if (args.query === "error query") {
-            return {
-              ok: false,
-              error: { code: "bridge_timeout", message: "timed out" },
-              transportFailure: true,
-            };
-          }
-          if (args.query === "empty query") {
-            return {
-              ok: true,
-              result: {
-                degraded: false,
-                retrieval_id: perTurnRetId,
-                text: "",
-                items: [],
-                shown_count: 0,
-                not_shown_count: 0,
-              },
-            };
-          }
+    const bridge = makeOkContextBridge({
+      extraResult: {
+        scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
+        detected_stacks: ["stack:bun", "stack:typescript"],
+        skipped_stack_count: 3,
+        skipped_stacks: ["stack:marimo", "stack:python"],
+      },
+      promptHandler: ({ args }) => {
+        if (args.query === "degraded query") {
+          return { ok: true, result: { degraded: true, reason: "offline" } };
+        }
+        if (args.query === "error query") {
+          return {
+            ok: false,
+            error: { code: "bridge_timeout", message: "timed out" },
+            transportFailure: true,
+          };
+        }
+        if (args.query === "empty query") {
           return {
             ok: true,
             result: {
               degraded: false,
               retrieval_id: perTurnRetId,
-              text: "# Relevant memories\n- [mem:cccc3333] (stack:marimo/fact) Never mutate globals across reactive cells",
-              items: [{ memory_id: MEM_UUID_3, injected: true }],
-              shown_count: 1,
+              text: "",
+              items: [],
+              shown_count: 0,
               not_shown_count: 0,
             },
           };
-        },
+        }
+        return {
+          ok: true,
+          result: {
+            degraded: false,
+            retrieval_id: perTurnRetId,
+            text: "# Relevant memories\n- [mem:cccc3333] (stack:marimo/fact) Never mutate globals across reactive cells",
+            items: [{ memory_id: MEM_UUID_3, injected: true }],
+            shown_count: 1,
+            not_shown_count: 0,
+          },
+        };
       },
     });
 

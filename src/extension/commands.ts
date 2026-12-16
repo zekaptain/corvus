@@ -253,6 +253,16 @@ async function handleStatus(
   return emitOutput(host, pi, ctx, content, summary, level, statusBadge);
 }
 
+function formatPreviewMetaLine(preview: {
+  retrievalId: string | null;
+  shownCount: number;
+  notShownCount: number;
+  content: string | null;
+  maxChars: number;
+}): string {
+  return `retrieval_id=${preview.retrievalId ?? "none"} shown_count=${preview.shownCount} not_shown_count=${preview.notShownCount} char_count=${preview.content ? preview.content.length : 0}/${preview.maxChars}`;
+}
+
 function formatPerTurnPreviewSection(
   perTurn: PerTurnPreviewResult,
   status: SessionStartStatusSnapshot,
@@ -268,7 +278,7 @@ function formatPerTurnPreviewSection(
       `Per-turn recall preview unavailable: memory ledger unreachable (${perTurn.reason}).`,
     ];
   }
-  const meta = `retrieval_id=${perTurn.retrievalId ?? "none"} shown_count=${perTurn.shownCount} not_shown_count=${perTurn.notShownCount} char_count=${perTurn.content ? perTurn.content.length : 0}/${perTurn.maxChars}`;
+  const meta = formatPreviewMetaLine(perTurn);
   if (!perTurn.content) {
     return [heading, meta, `No additional memories matched above min_score=${ptCfg.minScore}.`];
   }
@@ -305,7 +315,7 @@ async function handleInjectPreview(
 
   const header = [
     `Session-start injection preview (enabled=${preview.status.enabled}, source=${preview.status.source})`,
-    `retrieval_id=${preview.retrievalId ?? "none"} shown_count=${preview.shownCount} not_shown_count=${preview.notShownCount} char_count=${preview.content ? preview.content.length : 0}/${preview.maxChars}`,
+    formatPreviewMetaLine(preview),
   ];
 
   if (preview.scopes !== undefined || preview.detectedStacks !== undefined) {

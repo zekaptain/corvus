@@ -13,7 +13,7 @@
  *   without ever reading or mutating `payload.systemPrompt`.
  */
 
-import type { BridgePort } from "./bridge.ts";
+import type { BridgeCallResult, BridgePort } from "./bridge.ts";
 import { type CitationTracker, shortCitationId } from "./citations.ts";
 import {
   DEFAULT_PER_TURN_RECALL_CONFIG,
@@ -30,6 +30,7 @@ import {
   readBranchEntries,
   readSessionId,
   readSessionRef,
+  stringListOrUndefined,
 } from "./omp.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
@@ -185,11 +186,51 @@ function renderActiveMemoriesText(data: SessionContextResult): string {
   return raw ? shortenMemoryIdsInText(raw) : "";
 }
 
-function readStringArray(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
+type PreviewBridgeUnwrap<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false;
+      failure:
+        | { kind: "error"; code: string; message: string }
+        | { kind: "degraded"; reason: string };
+    };
+
+async function unwrapPreviewBridgeCall<T extends { degraded?: boolean; reason?: string }>(
+  call: () => Promise<BridgeCallResult<T>>,
+): Promise<PreviewBridgeUnwrap<T>> {
+  let res: BridgeCallResult<T>;
+  try {
+    res = await call();
+  } catch (err) {
+    return {
+      ok: false,
+      failure: {
+        kind: "error",
+        code: "internal_error",
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
   }
-  return value.filter((item): item is string => typeof item === "string");
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      failure: {
+        kind: "error",
+        code: res.error.code,
+        message: res.error.message,
+      },
+    };
+  }
+
+  const data = res.result;
+  if (!data || data.degraded) {
+    const reason =
+      typeof data?.reason === "string" && data.reason.trim() ? data.reason : "ledger unreachable";
+    return { ok: false, failure: { kind: "degraded", reason } };
+  }
+
+  return { ok: true, data };
 }
 
 function extractShownMemoryIds(data: SessionContextResult): string[] {
@@ -488,36 +529,14 @@ export class SessionStartInjector {
     excludeMemoryIds: string[],
     ctx: OmpContext | undefined,
   ): Promise<PerTurnPreviewResult> {
-    let ptRes: Awaited<ReturnType<SessionStartInjector["fetchPromptContext"]>>;
-    try {
-      ptRes = await this.fetchPromptContext(sessionId, query, excludeMemoryIds, ctx);
-    } catch (err) {
-      return {
-        kind: "error",
-        query,
-        code: "internal_error",
-        message: err instanceof Error ? err.message : String(err),
-      };
+    const unwrapped = await unwrapPreviewBridgeCall(() =>
+      this.fetchPromptContext(sessionId, query, excludeMemoryIds, ctx),
+    );
+    if (!unwrapped.ok) {
+      return { ...unwrapped.failure, query };
     }
 
-    if (!ptRes.ok) {
-      return {
-        kind: "error",
-        query,
-        code: ptRes.error.code,
-        message: ptRes.error.message,
-      };
-    }
-
-    const ptData = ptRes.result;
-    if (!ptData || ptData.degraded) {
-      const reason =
-        typeof ptData?.reason === "string" && ptData.reason.trim()
-          ? ptData.reason
-          : "ledger unreachable";
-      return { kind: "degraded", query, reason };
-    }
-
+    const ptData = unwrapped.data;
     const rawText = typeof ptData.text === "string" ? ptData.text.trimEnd() : "";
     const trimmed = rawText ? trimToMaxChars(rawText, this.perTurnConfig.maxChars) : "";
     return {
@@ -541,34 +560,14 @@ export class SessionStartInjector {
       return { kind: "no_session", status };
     }
 
-    let res: Awaited<ReturnType<SessionStartInjector["fetchSessionContext"]>>;
-    try {
-      res = await this.fetchSessionContext(sessionId, ctx, { includeDiagnostics: true });
-    } catch (err) {
-      return {
-        kind: "error",
-        code: "internal_error",
-        message: err instanceof Error ? err.message : String(err),
-        status,
-      };
+    const unwrapped = await unwrapPreviewBridgeCall(() =>
+      this.fetchSessionContext(sessionId, ctx, { includeDiagnostics: true }),
+    );
+    if (!unwrapped.ok) {
+      return { ...unwrapped.failure, status };
     }
 
-    if (!res.ok) {
-      return {
-        kind: "error",
-        code: res.error.code,
-        message: res.error.message,
-        status,
-      };
-    }
-
-    const data = res.result;
-    if (!data || data.degraded) {
-      const reason =
-        typeof data?.reason === "string" && data.reason.trim() ? data.reason : "ledger unreachable";
-      return { kind: "degraded", reason, status };
-    }
-
+    const data = unwrapped.data;
     const retrievalId = data.retrieval_id ?? null;
     const shownCount = typeof data.shown_count === "number" ? data.shown_count : 0;
     const notShownCount = typeof data.not_shown_count === "number" ? data.not_shown_count : 0;
@@ -576,11 +575,11 @@ export class SessionStartInjector {
     const content = composeSessionStartContent(memoriesText, this.config.maxChars, {
       includeRulesWhenEmpty: false,
     });
-    const scopes = readStringArray(data.scopes);
-    const detectedStacks = readStringArray(data.detected_stacks);
+    const scopes = stringListOrUndefined(data.scopes);
+    const detectedStacks = stringListOrUndefined(data.detected_stacks);
     const skippedStackCount =
       typeof data.skipped_stack_count === "number" ? data.skipped_stack_count : undefined;
-    const skippedStacks = readStringArray(data.skipped_stacks);
+    const skippedStacks = stringListOrUndefined(data.skipped_stacks);
 
     const trimmedQuery = typeof options.query === "string" ? options.query.trim() : "";
     let perTurn: PerTurnPreviewResult | undefined;

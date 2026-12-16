@@ -17,6 +17,7 @@ import {
   type OmpToolDefinition,
   type OmpToolResult,
   readSessionRef,
+  stringListOrUndefined,
 } from "./omp.ts";
 
 export const MEMORY_TOOL_NAMES = [
@@ -139,13 +140,6 @@ function formatBridgeFailure(
   }
 
   return jsonToolResult(details, true);
-}
-
-function stringListOrUndefined(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-  return value.filter((item): item is string => typeof item === "string");
 }
 
 function stringOrUndefined(value: unknown): string | undefined {
