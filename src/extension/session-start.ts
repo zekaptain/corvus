@@ -13,7 +13,7 @@
  *   without ever reading or mutating `payload.systemPrompt`.
  */
 
-import type { BridgePort } from "./bridge.ts";
+import type { BridgeCallResult, BridgePort } from "./bridge.ts";
 import { type CitationTracker, shortCitationId } from "./citations.ts";
 import {
   DEFAULT_PER_TURN_RECALL_CONFIG,
@@ -30,6 +30,7 @@ import {
   readBranchEntries,
   readSessionId,
   readSessionRef,
+  stringListOrUndefined,
 } from "./omp.ts";
 
 export const CORVUS_MEMORY_CUSTOM_TYPE = "corvus-memory";
@@ -39,7 +40,7 @@ export const CORVUS_MEMORY_RULES = [
   "# Corvus Memory",
   "- Tools: `memory_search` (memories, graph, past sessions), `memory_inspect` (sources/events/graph/status), `memory_write` (store memories/relations or batch `items`), `memory_review` (retire/quarantine/confirm/flag_contradiction; never approve).",
   "- Cite relied-upon memories inline as `[[mem:<id>]]` and past events as `[[ev:<id>]]` using the shown 8-char ID or full UUID (auto-recorded and stripped before display).",
-  "- Store durable user preferences, decisions, environment facts, and corrections with `memory_write`.",
+  "- Store durable user preferences, decisions, environment facts, and corrections with `memory_write`; set `scope` to the current project (default) for repo specifics, `stack:<name>` (e.g. `stack:python`, `stack:typescript`, `stack:marimo`) for cross-repo language/framework rules, or `global` only for stack-agnostic preferences.",
 ].join("\n");
 
 const RULES_MIN_BUDGET_HEADROOM = 100;
@@ -53,6 +54,10 @@ interface SessionContextResult {
   retrieval_id?: string | null;
   request_event_id?: string | null;
   strategy?: string;
+  scopes?: string[];
+  detected_stacks?: string[];
+  skipped_stack_count?: number;
+  skipped_stacks?: string[];
   text?: string;
   items?: Array<Record<string, unknown>>;
   shown_count?: number;
@@ -70,6 +75,23 @@ export interface SessionStartInjectionResult {
   };
 }
 
+export interface SessionStartPreviewOptions {
+  query?: string;
+}
+
+export type PerTurnPreviewResult =
+  | { kind: "error"; query: string; code: string; message: string }
+  | { kind: "degraded"; query: string; reason: string }
+  | {
+      kind: "ok";
+      query: string;
+      content: string | null;
+      retrievalId: string | null;
+      shownCount: number;
+      notShownCount: number;
+      maxChars: number;
+    };
+
 export type SessionStartPreviewResult =
   | { kind: "no_session"; status: SessionStartStatusSnapshot }
   | { kind: "error"; code: string; message: string; status: SessionStartStatusSnapshot }
@@ -81,6 +103,11 @@ export type SessionStartPreviewResult =
       shownCount: number;
       notShownCount: number;
       maxChars: number;
+      scopes?: string[];
+      detectedStacks?: string[];
+      skippedStackCount?: number;
+      skippedStacks?: string[];
+      perTurn?: PerTurnPreviewResult;
       status: SessionStartStatusSnapshot;
     };
 
@@ -157,6 +184,53 @@ function renderActiveMemoriesText(data: SessionContextResult): string {
   }
   const raw = typeof data.text === "string" ? data.text.trimEnd() : "";
   return raw ? shortenMemoryIdsInText(raw) : "";
+}
+
+type PreviewBridgeUnwrap<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false;
+      failure:
+        | { kind: "error"; code: string; message: string }
+        | { kind: "degraded"; reason: string };
+    };
+
+async function unwrapPreviewBridgeCall<T extends { degraded?: boolean; reason?: string }>(
+  call: () => Promise<BridgeCallResult<T>>,
+): Promise<PreviewBridgeUnwrap<T>> {
+  let res: BridgeCallResult<T>;
+  try {
+    res = await call();
+  } catch (err) {
+    return {
+      ok: false,
+      failure: {
+        kind: "error",
+        code: "internal_error",
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      failure: {
+        kind: "error",
+        code: res.error.code,
+        message: res.error.message,
+      },
+    };
+  }
+
+  const data = res.result;
+  if (!data || data.degraded) {
+    const reason =
+      typeof data?.reason === "string" && data.reason.trim() ? data.reason : "ledger unreachable";
+    return { ok: false, failure: { kind: "degraded", reason } };
+  }
+
+  return { ok: true, data };
 }
 
 function extractShownMemoryIds(data: SessionContextResult): string[] {
@@ -357,9 +431,20 @@ export class SessionStartInjector {
     return { compactionEpoch, alreadyInjectedOnBranch };
   }
 
-  private fetchSessionContext(sessionId: string, ctx: OmpContext | undefined) {
+  private fetchSessionContext(
+    sessionId: string,
+    ctx: OmpContext | undefined,
+    options: { includeDiagnostics?: boolean } = {},
+  ) {
     const { cwd, project } = readSessionRef(ctx);
     const bridgeMaxChars = computeBridgeMaxChars(this.config.maxChars);
+    const args: Record<string, unknown> = {
+      max_chars: bridgeMaxChars,
+      max_items: this.config.maxItems,
+    };
+    if (options.includeDiagnostics) {
+      args.include_diagnostics = true;
+    }
     return this.bridge.call<SessionContextResult>(
       "session_context",
       {
@@ -367,10 +452,7 @@ export class SessionStartInjector {
         cwd,
         project,
       },
-      {
-        max_chars: bridgeMaxChars,
-        max_items: this.config.maxItems,
-      },
+      args,
       {
         timeoutMs: this.config.timeoutMs,
       },
@@ -441,41 +523,51 @@ export class SessionStartInjector {
     };
   }
 
-  async preview(ctx: OmpContext | undefined): Promise<SessionStartPreviewResult> {
+  private async previewPerTurnRecall(
+    sessionId: string,
+    query: string,
+    excludeMemoryIds: string[],
+    ctx: OmpContext | undefined,
+  ): Promise<PerTurnPreviewResult> {
+    const unwrapped = await unwrapPreviewBridgeCall(() =>
+      this.fetchPromptContext(sessionId, query, excludeMemoryIds, ctx),
+    );
+    if (!unwrapped.ok) {
+      return { ...unwrapped.failure, query };
+    }
+
+    const ptData = unwrapped.data;
+    const rawText = typeof ptData.text === "string" ? ptData.text.trimEnd() : "";
+    const trimmed = rawText ? trimToMaxChars(rawText, this.perTurnConfig.maxChars) : "";
+    return {
+      kind: "ok",
+      query,
+      content: trimmed || null,
+      retrievalId: ptData.retrieval_id ?? null,
+      shownCount: typeof ptData.shown_count === "number" ? ptData.shown_count : 0,
+      notShownCount: typeof ptData.not_shown_count === "number" ? ptData.not_shown_count : 0,
+      maxChars: this.perTurnConfig.maxChars,
+    };
+  }
+
+  async preview(
+    ctx: OmpContext | undefined,
+    options: SessionStartPreviewOptions = {},
+  ): Promise<SessionStartPreviewResult> {
     const sessionId = readSessionId(ctx);
     const status = this.statusSnapshot(sessionId, ctx);
     if (!sessionId) {
       return { kind: "no_session", status };
     }
 
-    let res: Awaited<ReturnType<SessionStartInjector["fetchSessionContext"]>>;
-    try {
-      res = await this.fetchSessionContext(sessionId, ctx);
-    } catch (err) {
-      return {
-        kind: "error",
-        code: "internal_error",
-        message: err instanceof Error ? err.message : String(err),
-        status,
-      };
+    const unwrapped = await unwrapPreviewBridgeCall(() =>
+      this.fetchSessionContext(sessionId, ctx, { includeDiagnostics: true }),
+    );
+    if (!unwrapped.ok) {
+      return { ...unwrapped.failure, status };
     }
 
-    if (!res.ok) {
-      return {
-        kind: "error",
-        code: res.error.code,
-        message: res.error.message,
-        status,
-      };
-    }
-
-    const data = res.result;
-    if (!data || data.degraded) {
-      const reason =
-        typeof data?.reason === "string" && data.reason.trim() ? data.reason : "ledger unreachable";
-      return { kind: "degraded", reason, status };
-    }
-
+    const data = unwrapped.data;
     const retrievalId = data.retrieval_id ?? null;
     const shownCount = typeof data.shown_count === "number" ? data.shown_count : 0;
     const notShownCount = typeof data.not_shown_count === "number" ? data.not_shown_count : 0;
@@ -483,6 +575,18 @@ export class SessionStartInjector {
     const content = composeSessionStartContent(memoriesText, this.config.maxChars, {
       includeRulesWhenEmpty: false,
     });
+    const scopes = stringListOrUndefined(data.scopes);
+    const detectedStacks = stringListOrUndefined(data.detected_stacks);
+    const skippedStackCount =
+      typeof data.skipped_stack_count === "number" ? data.skipped_stack_count : undefined;
+    const skippedStacks = stringListOrUndefined(data.skipped_stacks);
+
+    const trimmedQuery = typeof options.query === "string" ? options.query.trim() : "";
+    let perTurn: PerTurnPreviewResult | undefined;
+    if (trimmedQuery) {
+      const shownUuids = extractShownMemoryIds(data).filter((id) => UUID_RE.test(id));
+      perTurn = await this.previewPerTurnRecall(sessionId, trimmedQuery, shownUuids, ctx);
+    }
 
     return {
       kind: "ok",
@@ -491,6 +595,11 @@ export class SessionStartInjector {
       shownCount,
       notShownCount,
       maxChars: this.config.maxChars,
+      ...(scopes !== undefined ? { scopes } : {}),
+      ...(detectedStacks !== undefined ? { detectedStacks } : {}),
+      ...(skippedStackCount !== undefined ? { skippedStackCount } : {}),
+      ...(skippedStacks !== undefined ? { skippedStacks } : {}),
+      ...(perTurn !== undefined ? { perTurn } : {}),
       status,
     };
   }

@@ -74,6 +74,7 @@ function makeOkContextBridge(
     items?: Array<Record<string, unknown>>;
     shownCount?: number;
     notShownCount?: number;
+    extraResult?: Record<string, unknown>;
     promptHandler?: InMemoryBridgeResponder;
   } = {},
 ): InMemoryBridge {
@@ -112,6 +113,7 @@ function makeOkContextBridge(
           not_shown_count: opts.notShownCount ?? 0,
           char_count: memoriesText.length,
           max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
+          ...(opts.extraResult ?? {}),
         },
       }),
       ...(opts.promptHandler ? { prompt_context: opts.promptHandler } : {}),
@@ -749,8 +751,115 @@ describe("Session-start injection and gated per-turn auto-recall", () => {
     assertInjectedMessage(liveRes[0], "[mem:aaaa1111]");
     assert.equal(bridgeOk.calls.length, 2);
     assert.deepEqual(bridgeOk.calls[1].session, bridgeOk.calls[0].session);
+    assert.equal(bridgeOk.calls[0].args.include_diagnostics, true);
+    assert.equal("include_diagnostics" in bridgeOk.calls[1].args, false);
     assert.equal(injectorOk.statusSnapshot("sid-preview-1", ctx).injectedInCurrentSession, true);
     assert.deepEqual(warningsOk, []);
+  });
+
+  it("includes scope guidance in CORVUS_MEMORY_RULES and previews stack diagnostics + per-turn recall without mutating state", async () => {
+    assert.match(CORVUS_MEMORY_RULES, /stack:<name>/);
+    assert.match(CORVUS_MEMORY_RULES, /`global`/);
+
+    const perTurnRetId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const bridge = makeOkContextBridge({
+      extraResult: {
+        scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
+        detected_stacks: ["stack:bun", "stack:typescript"],
+        skipped_stack_count: 3,
+        skipped_stacks: ["stack:marimo", "stack:python"],
+      },
+      promptHandler: ({ args }) => {
+        if (args.query === "degraded query") {
+          return { ok: true, result: { degraded: true, reason: "offline" } };
+        }
+        if (args.query === "error query") {
+          return {
+            ok: false,
+            error: { code: "bridge_timeout", message: "timed out" },
+            transportFailure: true,
+          };
+        }
+        if (args.query === "empty query") {
+          return {
+            ok: true,
+            result: {
+              degraded: false,
+              retrieval_id: perTurnRetId,
+              text: "",
+              items: [],
+              shown_count: 0,
+              not_shown_count: 0,
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            degraded: false,
+            retrieval_id: perTurnRetId,
+            text: "# Relevant memories\n- [mem:cccc3333] (stack:marimo/fact) Never mutate globals across reactive cells",
+            items: [{ memory_id: MEM_UUID_3, injected: true }],
+            shown_count: 1,
+            not_shown_count: 0,
+          },
+        };
+      },
+    });
+
+    const { runtime } = setupRuntime({
+      config: { mem: "mem", sessionStartInjection: false, perTurnRecall: true },
+      bridge,
+      report: () => undefined,
+    });
+    const injector = runtime.injector;
+    assert.ok(injector);
+
+    const sid = "sid-preview-diag";
+    const ctx = makeCtx(makeSessionManager(sid), { cwd: "/tmp/repos/corvus" });
+
+    const resOk = await injector.preview(ctx, { query: "marimo reactive cells" });
+    assert.equal(resOk.kind, "ok");
+    assert.deepEqual(resOk.scopes, ["corvus", "stack:bun", "stack:typescript", "global"]);
+    assert.deepEqual(resOk.detectedStacks, ["stack:bun", "stack:typescript"]);
+    assert.equal(resOk.skippedStackCount, 3);
+    assert.deepEqual(resOk.skippedStacks, ["stack:marimo", "stack:python"]);
+    assert.equal(resOk.perTurn?.kind, "ok");
+    if (resOk.perTurn?.kind === "ok") {
+      assert.equal(resOk.perTurn.query, "marimo reactive cells");
+      assert.equal(resOk.perTurn.retrievalId, perTurnRetId);
+      assert.equal(resOk.perTurn.shownCount, 1);
+      assert.match(resOk.perTurn.content ?? "", /stack:marimo\/fact/);
+    }
+
+    // Bridge received include_diagnostics: true on session_context and excluded shown UUIDs on prompt_context.
+    assert.equal(bridge.calls.length, 2);
+    assert.equal(bridge.calls[0].op, "session_context");
+    assert.equal(bridge.calls[0].args.include_diagnostics, true);
+    assert.equal(bridge.calls[1].op, "prompt_context");
+    assert.equal(bridge.calls[1].args.query, "marimo reactive cells");
+    assert.deepEqual(bridge.calls[1].args.exclude_memory_ids, [MEM_UUID_1, MEM_UUID_2]);
+
+    // Preview must not mutate injector state or CitationTracker.
+    assert.equal(injector.statusSnapshot(sid, ctx).injectedInCurrentSession, false);
+    assert.equal(runtime.citations.resolveTag(sid, "mem", "aaaa1111"), null);
+    assert.equal(runtime.citations.resolveTag(sid, "mem", "cccc3333"), null);
+
+    // Check empty, degraded, and error per-turn preview branches.
+    const resEmpty = await injector.preview(ctx, { query: "empty query" });
+    assert.equal(resEmpty.kind, "ok");
+    assert.equal(resEmpty.perTurn?.kind, "ok");
+    if (resEmpty.perTurn?.kind === "ok") {
+      assert.equal(resEmpty.perTurn.content, null);
+    }
+
+    const resDegraded = await injector.preview(ctx, { query: "degraded query" });
+    assert.equal(resDegraded.kind, "ok");
+    assert.equal(resDegraded.perTurn?.kind, "degraded");
+
+    const resErr = await injector.preview(ctx, { query: "error query" });
+    assert.equal(resErr.kind, "ok");
+    assert.equal(resErr.perTurn?.kind, "error");
   });
 
   it("returns structured preview outcomes for empty, no_session, degraded, error, and rejected calls", async () => {

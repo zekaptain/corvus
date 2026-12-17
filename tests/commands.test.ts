@@ -559,6 +559,115 @@ describe("/corvus slash command (MEM-43)", () => {
     assert.equal(readFileSync(cfgPath, "utf8"), initialCfg);
   });
 
+  it("renders stack scope diagnostics and optional per-turn recall in /corvus inject preview [query]", async () => {
+    const uiNotices: Array<{ msg: string; level?: string }> = [];
+    const mem1 = "019d4e5a-1b2c-7def-89ab-0001aaaa1111";
+    const mem2 = "019d4e5a-1b2c-7def-89ab-0002bbbb2222";
+    const bridge = new InMemoryBridge({
+      handlers: {
+        session_context: ({ args }) => ({
+          ok: true,
+          result: {
+            degraded: false,
+            retrieval_id: "33333333-3333-4333-8333-333333333333",
+            strategy: "session_start_v1",
+            scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
+            detected_stacks: ["stack:bun", "stack:typescript"],
+            skipped_stack_count: 2,
+            skipped_stacks: ["stack:marimo", "stack:python"],
+            text: `# Active memories\n- [${mem1}] (corvus/fact) Run bun run ci before push`,
+            items: [
+              {
+                memory_id: mem1,
+                scope: "corvus",
+                type: "fact",
+                content: "Run bun run ci before push",
+              },
+            ],
+            shown_count: 1,
+            not_shown_count: 0,
+            char_count: 64,
+            max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
+          },
+        }),
+        prompt_context: ({ args }) => {
+          if (args.query === "no hits here") {
+            return {
+              ok: true,
+              result: {
+                degraded: false,
+                retrieval_id: "44444444-4444-4444-8444-444444444444",
+                text: "",
+                items: [],
+                shown_count: 0,
+                not_shown_count: 0,
+              },
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              degraded: false,
+              retrieval_id: "55555555-5555-4555-8555-555555555555",
+              text: "# Relevant memories\n- [mem:bbbb2222] (stack:marimo/fact) Keep cells pure",
+              items: [{ memory_id: mem2, injected: true }],
+              shown_count: 1,
+              not_shown_count: 0,
+            },
+          };
+        },
+      },
+    });
+
+    const { runtime, cmd } = setupCommand({
+      config: { mem: "mem", sessionStartInjection: false, perTurnRecall: true },
+      bridge,
+    });
+    const ctx: OmpContext = {
+      cwd: "/tmp/repos/corvus",
+      hasUI: true,
+      ui: {
+        notify: (msg, level) => uiNotices.push({ msg, level }),
+      },
+      sessionManager: new FakeSessionManager("sid-preview-query"),
+    };
+
+    const diagRes = await cmd.handler("inject preview", ctx);
+    assert.match(
+      diagRes.content,
+      /scopes=corvus, stack:bun, stack:typescript, global \(detected_stacks=stack:bun, stack:typescript\)/,
+    );
+    assert.match(diagRes.content, /skipped_stack_memories=2 \(stack:marimo, stack:python\)/);
+    assert.equal(diagRes.content.includes("Per-turn recall preview"), false);
+    assert.equal(bridge.calls.length, 1);
+    assert.equal(bridge.calls[0].args.include_diagnostics, true);
+
+    const queryRes = await cmd.handler("inject preview marimo reactive cells", ctx);
+    assert.match(
+      queryRes.content,
+      /=== Per-turn recall preview \(query="marimo reactive cells", min_score=/,
+    );
+    assert.match(queryRes.content, /retrieval_id=55555555-5555-4555-8555-555555555555/);
+    assert.match(queryRes.content, /stack:marimo\/fact/);
+    assert.equal(uiNotices[1].level, "info");
+    assert.match(uiNotices[1].msg, /per-turn: 1 shown/);
+    assert.equal(bridge.calls.length, 3);
+    assert.equal(bridge.calls[2].op, "prompt_context");
+    assert.equal(bridge.calls[2].args.query, "marimo reactive cells");
+    assert.deepEqual(bridge.calls[2].args.exclude_memory_ids, [mem1]);
+    assert.equal(
+      runtime.injector?.statusSnapshot("sid-preview-query", ctx).injectedInCurrentSession,
+      false,
+    );
+    assert.equal(runtime.citations.resolveTag("sid-preview-query", "mem", "bbbb2222"), null);
+
+    const emptyPtRes = await cmd.handler("inject preview no hits here", ctx);
+    assert.match(emptyPtRes.content, /No additional memories matched above min_score=/);
+
+    const helpRes = await cmd.handler("help", ctx);
+    assert.match(helpRes.content, /\/corvus inject preview \[query\]/);
+  });
+
   it("ignores corvus-command custom_message in OmpMapper", () => {
     const mapper = new OmpMapper();
     const sm = new FakeSessionManager("sid-cmd-mapper");
