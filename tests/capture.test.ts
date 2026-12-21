@@ -300,6 +300,7 @@ describe("OmpMapper — verified event mapping", () => {
     const outcome = all.find((r) => r.kind === "outcome");
     assert.ok(outcome);
     assert.equal(outcome.payload?.closed_by, "session_stop");
+    assert.equal(outcome.payload?.outcome_status, "completed");
     assert.equal(outcome.payload?.result_kind, "text");
     assert.equal(outcome.payload?.turn_id, 1);
 
@@ -351,6 +352,7 @@ describe("OmpMapper — verified event mapping", () => {
     assert.equal(outcomes1.length, 1);
     assert.equal(outcomes1[0].source_key, "turn:99ad21fd");
     assert.equal(outcomes1[0].payload?.closed_by, "agent_end");
+    assert.equal(outcomes1[0].payload?.outcome_status, "interrupted");
     assert.equal(outcomes1[0].payload?.result_kind, "interrupted");
 
     const mapper2 = new OmpMapper({ clock: fixedClock() });
@@ -396,7 +398,55 @@ describe("OmpMapper — verified event mapping", () => {
     assert.ok(sigOutcome);
     assert.equal(sigOutcome.source_key, "turn:09bfb400");
     assert.equal(sigOutcome.payload?.closed_by, "session_shutdown");
+    assert.equal(sigOutcome.payload?.outcome_status, "cancelled");
     assert.equal(sigOutcome.payload?.result_kind, "interrupted");
+  });
+
+  it("emits canonical outcome_status across aborted, error, shutdown-after-error, and length outcomes", () => {
+    const runTurn = (
+      stopReason: string,
+      closedBy: "agent_end" | "session_shutdown",
+      errorMessage?: string,
+    ) => {
+      const mapper = new OmpMapper({ clock: fixedClock() });
+      const sm = new FakeSessionManager(
+        `sid-${stopReason}-${closedBy}`,
+        `/tmp/${stopReason}.jsonl`,
+      );
+      const ctx = makeCtx(sm);
+      const u = { role: "user", content: "Do work", timestamp: 1795575700000 };
+      sm.push({ type: "message", id: "u1", message: u });
+      mapper.handle("message_end", { message: u }, ctx);
+      const a = {
+        role: "assistant",
+        content: [{ type: "text", text: "Working" }],
+        stopReason,
+        ...(errorMessage ? { errorMessage } : {}),
+        timestamp: 1795575701000,
+      };
+      sm.push({ type: "message", id: "a1", message: a });
+      mapper.handle("turn_end", { turnIndex: 0, message: a }, ctx);
+      const out = mapper.handle(closedBy, {}, ctx);
+      const outcome = out.find((r) => r.kind === "outcome");
+      assert.ok(outcome);
+      return outcome;
+    };
+
+    const aborted = runTurn("aborted", "agent_end", "Stopped by parent agent");
+    assert.equal(aborted.payload?.outcome_status, "cancelled");
+    assert.equal(aborted.payload?.stop_reason, "aborted");
+
+    const apiError = runTurn("error", "agent_end", "400 request exceeds context window");
+    assert.equal(apiError.payload?.outcome_status, "error");
+    assert.equal(apiError.payload?.stop_reason, "error");
+
+    const shutdownAfterError = runTurn("error", "session_shutdown", "400 provider error");
+    assert.equal(shutdownAfterError.payload?.outcome_status, "error");
+    assert.equal(shutdownAfterError.payload?.closed_by, "session_shutdown");
+
+    const length = runTurn("length", "agent_end");
+    assert.equal(length.payload?.outcome_status, undefined);
+    assert.equal("outcome_status" in (length.payload ?? {}), false);
   });
 });
 
