@@ -38,6 +38,8 @@ export type EventKind =
   | "outcome"
   | "note";
 
+export type OutcomeStatus = "completed" | "cancelled" | "error" | "interrupted";
+
 export interface SessionInfo {
   cwd?: string;
   model?: string;
@@ -231,6 +233,26 @@ function stopReasonToResultKind(
     return "interrupted";
   }
   return stopReason || "completed";
+}
+
+function toOutcomeStatus(
+  stopReason: string | undefined,
+  resultKind: string,
+  closedBy: "session_stop" | "agent_end" | "session_shutdown",
+): OutcomeStatus | undefined {
+  if (stopReason === "error" || resultKind === "error") {
+    return "error";
+  }
+  if (stopReason === "aborted" || resultKind === "aborted" || closedBy === "session_shutdown") {
+    return "cancelled";
+  }
+  if (resultKind === "interrupted") {
+    return "interrupted";
+  }
+  if (stopReason === "stop" || resultKind === "completed") {
+    return "completed";
+  }
+  return undefined;
 }
 
 function pickUsage(
@@ -698,6 +720,7 @@ export class OmpMapper {
     const lastMsg = payload.last_assistant_message;
     const stopReason = lastMsg?.stopReason ?? state.turnLastStopReason;
     const resultKind = stopReasonToResultKind(stopReason, closedBy);
+    const outcomeStatus = toOutcomeStatus(stopReason, resultKind, closedBy);
     const turnKey =
       state.turnPromptEntryId ??
       state.turnLastEntryId ??
@@ -727,6 +750,7 @@ export class OmpMapper {
           state,
           compactObject({
             closed_by: closedBy,
+            outcome_status: outcomeStatus,
             result_kind: resultKind,
             stop_reason: stopReason,
             turn_id: payload.turn_id ?? state.turnLastIndex,
