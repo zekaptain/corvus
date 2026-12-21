@@ -21,6 +21,7 @@ export const EXTENSION_SOURCE_FILES = [
   "auto-capture.ts",
   "tools.ts",
   "session-start.ts",
+  "overlay.ts",
   "commands.ts",
 ] as const;
 export const CONFIG_FILE_NAME = "config.json";

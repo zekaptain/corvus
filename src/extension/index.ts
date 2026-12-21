@@ -28,8 +28,15 @@ import {
   type OmpContext,
   type OmpExtensionAPI,
   OmpHost,
+  isSubagentContext,
   readSessionRef,
 } from "./omp.ts";
+import {
+  CORVUS_INSPECT_SHORTCUT,
+  CORVUS_STATUS_KEY,
+  formatCorvusStatusBadge,
+  openInjectionOverlay,
+} from "./overlay.ts";
 import { SessionStartInjector } from "./session-start.ts";
 import { RecordSink } from "./sink.ts";
 import { registerMemoryTools } from "./tools.ts";
@@ -130,6 +137,7 @@ export function createRuntime(
     injector = new SessionStartInjector(bridge, sessionStartCfg, host.emitWarning, {
       perTurnRecall: perTurnCfg,
       citations,
+      clock: options.clock,
     });
     autoCapture = new AutoCaptureController(bridge, autoCaptureCfg);
   } else if (configError) {
@@ -166,6 +174,21 @@ export function createRuntime(
       const instanceId = nextInstanceId++;
       activeInstances += 1;
       let instanceClosed = false;
+      let statusBadgeActive = false;
+
+      const syncStatus = (ctx: OmpContext | undefined): void => {
+        if (!ctx?.hasUI || isSubagentContext(ctx)) {
+          return;
+        }
+        const badge = formatCorvusStatusBadge(injector, ctx);
+        if (badge !== undefined) {
+          host.setStatus(ctx, CORVUS_STATUS_KEY, badge);
+          statusBadgeActive = true;
+        } else if (statusBadgeActive) {
+          host.setStatus(ctx, CORVUS_STATUS_KEY, undefined);
+          statusBadgeActive = false;
+        }
+      };
 
       registerMemoryTools(pi, bridge, {
         toolTimeoutMs,
@@ -181,7 +204,32 @@ export function createRuntime(
         autoCapture,
         disabledReason: configError,
         host,
+        onStatusSync: syncStatus,
       });
+
+      if (typeof pi.registerShortcut === "function") {
+        try {
+          pi.registerShortcut(CORVUS_INSPECT_SHORTCUT, {
+            description: "Inspect Corvus injected session-start memories",
+            handler: (ctx) => {
+              host.rememberContext(ctx);
+              if (isSubagentContext(ctx)) {
+                return undefined;
+              }
+              return openInjectionOverlay(ctx, injector, {
+                disabledReason: configError,
+              }).catch((err) => {
+                host.warnOnce(
+                  "overlay",
+                  `corvus: failed to open injection overlay (${err instanceof Error ? err.message : err})`,
+                );
+              });
+            },
+          });
+        } catch {
+          // Shortcut registration is optional across host environments.
+        }
+      }
 
       if (typeof pi.registerAssistantTextRenderer === "function") {
         try {
@@ -196,7 +244,9 @@ export function createRuntime(
         if (!injector) {
           return undefined;
         }
-        return injector.handleBeforeAgentStart(ctx, payload);
+        const result = await injector.handleBeforeAgentStart(ctx, payload);
+        syncStatus(ctx);
+        return result;
       });
 
       pi.on("assistant_message", (payload, ctx) => {
@@ -285,12 +335,28 @@ export function createRuntime(
             );
           }
 
-          if (eventName === "session_shutdown" && !instanceClosed) {
-            instanceClosed = true;
-            activeInstances = Math.max(0, activeInstances - 1);
-            if (activeInstances === 0) {
-              sink?.scheduleClose();
-              bridge?.disconnectIdle();
+          if (
+            eventName === "session_start" ||
+            eventName === "session_switch" ||
+            eventName === "session_branch" ||
+            eventName === "session_clear" ||
+            eventName === "session_compact"
+          ) {
+            syncStatus(ctx);
+          }
+
+          if (eventName === "session_shutdown") {
+            if (!isSubagentContext(ctx) && statusBadgeActive) {
+              host.setStatus(ctx, CORVUS_STATUS_KEY, undefined);
+              statusBadgeActive = false;
+            }
+            if (!instanceClosed) {
+              instanceClosed = true;
+              activeInstances = Math.max(0, activeInstances - 1);
+              if (activeInstances === 0) {
+                sink?.scheduleClose();
+                bridge?.disconnectIdle();
+              }
             }
           }
           // Return undefined so omp never treats this handler as blocking or mutating.

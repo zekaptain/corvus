@@ -97,7 +97,7 @@ describe("/corvus slash command (MEM-43)", () => {
     );
     assert.deepEqual(
       getCorvusArgumentCompletions("inject ").map((c) => c.value),
-      ["inject status", "inject on", "inject off", "inject preview"],
+      ["inject status", "inject on", "inject off", "inject show", "inject preview"],
     );
     assert.deepEqual(
       getCorvusArgumentCompletions("s").map((c) => c.value),
@@ -143,7 +143,7 @@ describe("/corvus slash command (MEM-43)", () => {
 
     const sm = new FakeSessionManager("sid-cmd-1");
     const uiNotices: Array<{ msg: string; level?: string }> = [];
-    const uiStatuses: Array<{ key: string; text: string }> = [];
+    const uiStatuses: Array<{ key: string; text: string | undefined }> = [];
     const ctx: OmpContext = {
       cwd: "/tmp/repos/corvus",
       hasUI: true,
@@ -666,6 +666,75 @@ describe("/corvus slash command (MEM-43)", () => {
 
     const helpRes = await cmd.handler("help", ctx);
     assert.match(helpRes.content, /\/corvus inject preview \[query\]/);
+  });
+
+  it("opens overlay for /corvus inject show in interactive UI and falls back to text when headless", async () => {
+    const bridge = new InMemoryBridge({
+      handlers: {
+        session_context: () => ({
+          ok: true,
+          result: {
+            degraded: false,
+            retrieval_id: "ret-show-1",
+            text: "# Active memories\n- [mem:55556666] Show me in overlay",
+            items: [{ memory_id: "55556666-5555-4555-8555-555566666666" }],
+            shown_count: 1,
+            not_shown_count: 0,
+          },
+        }),
+      },
+    });
+    const { pi, cmd } = setupCommand({
+      config: { mem: "mem", sessionStartInjection: true },
+      bridge,
+    });
+    const sm = new FakeSessionManager("sid-inject-show");
+
+    // First inject on Turn 1 so cached record exists
+    await pi.emitAsync(
+      "before_agent_start",
+      { prompt: "hello" },
+      { cwd: "/tmp/p", sessionManager: sm },
+    );
+
+    // Interactive UI: opens overlay and emits zero messages into transcript
+    let overlayOpened = false;
+    let overlayOutput = "";
+    const uiCtx: OmpContext = {
+      cwd: "/tmp/p",
+      hasUI: true,
+      sessionManager: sm,
+      ui: {
+        custom: (factory) =>
+          new Promise((resolve) => {
+            overlayOpened = true;
+            const view = factory(
+              { requestRender: () => undefined, size: () => ({ columns: 80, rows: 24 }) },
+              { fg: (_c, t) => t, bold: (t) => t },
+              undefined,
+              resolve,
+            ) as { render: (w: number) => string[]; handleInput?: (d: string) => void };
+            overlayOutput = view.render(76).join("\n");
+            view.handleInput?.("\x1b");
+          }),
+      },
+    };
+    const uiRes = await cmd.handler("inject show", uiCtx);
+    assert.equal(overlayOpened, true);
+    assert.equal(uiRes.content, "");
+    assert.equal(pi.sentMessages.length, 0);
+    assert.match(overlayOutput, /Show me in overlay/);
+
+    // Headless fallback: prints formatted document via corvus-command
+    const headlessRes = await cmd.handler("inject show", {
+      cwd: "/tmp/p",
+      hasUI: false,
+      sessionManager: sm,
+    });
+    assert.match(headlessRes.content, /Corvus Memory Injection \(Turn 1 \(hidden\)\)/);
+    assert.match(headlessRes.content, /Show me in overlay/);
+    assert.equal(pi.sentMessages.length, 1);
+    assert.equal(pi.sentMessages[0].customType, CORVUS_COMMAND_CUSTOM_TYPE);
   });
 
   it("ignores corvus-command custom_message in OmpMapper", () => {

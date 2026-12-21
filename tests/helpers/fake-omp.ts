@@ -7,6 +7,7 @@ import type {
   OmpHookPayload,
   OmpSessionEntry,
   OmpSessionHeader,
+  OmpShortcutDefinition,
   OmpToolDefinition,
 } from "../../src/extension/omp.ts";
 
@@ -77,6 +78,7 @@ export class FakePi implements OmpExtensionAPI {
   >();
   readonly tools = new Map<string, OmpToolDefinition>();
   readonly commands = new Map<string, OmpCommandDefinition>();
+  readonly shortcuts = new Map<string, OmpShortcutDefinition>();
   readonly assistantTextRenderers: OmpAssistantTextRenderer[] = [];
   readonly sentMessages: OmpCommandMessage[] = [];
   readonly actionMethodCalls: string[] = [];
@@ -98,6 +100,10 @@ export class FakePi implements OmpExtensionAPI {
 
   registerCommand(name: string, definition: OmpCommandDefinition): void {
     this.commands.set(name, definition);
+  }
+
+  registerShortcut(key: string, definition: OmpShortcutDefinition): void {
+    this.shortcuts.set(key, definition);
   }
 
   registerAssistantTextRenderer(renderer: OmpAssistantTextRenderer): void {
