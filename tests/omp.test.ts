@@ -132,7 +132,7 @@ describe("omp host adapter and defensive readers", () => {
     const host = new OmpHost();
     const pi = new FakePi();
     const notices: Array<{ msg: string; level?: string }> = [];
-    const statuses: Array<{ key: string; text: string }> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
 
     const okResult = host.emitCommandOutput(
       pi,

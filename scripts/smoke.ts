@@ -488,7 +488,11 @@ class SmokeOmpPi implements OmpExtensionAPI {
           this.notifications.push({ message, level });
         },
         setStatus: (key, text) => {
-          this.statuses.set(key, text);
+          if (text === undefined) {
+            this.statuses.delete(key);
+          } else {
+            this.statuses.set(key, text);
+          }
         },
       },
     };

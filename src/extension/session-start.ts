@@ -135,9 +135,36 @@ export interface SessionStartStatusSnapshot {
   perTurnRecall: PerTurnRecallStatusSnapshot;
 }
 
+export interface PerTurnInjectionRecord {
+  query: string;
+  content: string;
+  retrievalId: string | null;
+  shownCount: number;
+  notShownCount: number | null;
+  maxChars: number;
+  injectedAt?: string;
+}
+
+export interface SessionInjectionRecord {
+  source: "live" | "branch";
+  sessionId: string;
+  compactionEpoch: string;
+  content: string;
+  retrievalId: string | null;
+  shownCount: number | null;
+  notShownCount: number | null;
+  charCount: number;
+  maxChars: number;
+  scopes?: string[];
+  detectedStacks?: string[];
+  injectedAt?: string;
+  perTurnInjections: PerTurnInjectionRecord[];
+}
+
 export interface SessionStartInjectorOptions {
   perTurnRecall?: PerTurnRecallConfig;
   citations?: CitationTracker;
+  clock?: () => string;
 }
 
 function computeBridgeMaxChars(configuredMaxChars: number): number {
@@ -313,15 +340,47 @@ function composeSessionStartContent(
   return withoutRules || null;
 }
 
+const MEMORY_BULLET_RE = /^- \[(?:mem:)?[0-9a-z-]+\]\s/i;
+
+function extractCustomMessageText(entry: {
+  content?: string | Array<{ type?: string; text?: string }>;
+  message?: { content?: string | Array<{ type?: string; text?: string }> };
+}): string | null {
+  const raw = entry.content ?? entry.message?.content;
+  if (typeof raw === "string") {
+    return raw.trimEnd() || null;
+  }
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => part.text ?? "");
+    const joined = parts.join("\n").trimEnd();
+    return joined || null;
+  }
+  return null;
+}
+
+function countRenderedMemoryBullets(content: string): number {
+  let count = 0;
+  for (const line of content.split("\n")) {
+    if (MEMORY_BULLET_RE.test(line.trimStart())) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export class SessionStartInjector {
   private readonly bridge: BridgePort;
   private readonly config: SessionStartConfig;
   private readonly perTurnConfig: PerTurnRecallConfig;
   private readonly citations?: CitationTracker;
+  private readonly clock: () => string;
   private readonly report: FailureReporter;
   private readonly attemptedEpochs = new Set<string>();
   private readonly injectedSessions = new Set<string>();
   private readonly shownInEpoch = new Map<string, Set<string>>();
+  private readonly epochInjections = new Map<string, SessionInjectionRecord>();
   private enabledOverride: boolean | null = null;
   private reported = false;
 
@@ -335,6 +394,7 @@ export class SessionStartInjector {
     this.config = config;
     this.perTurnConfig = options.perTurnRecall ?? { ...DEFAULT_PER_TURN_RECALL_CONFIG };
     this.citations = options.citations;
+    this.clock = options.clock ?? (() => new Date().toISOString());
     this.report = report;
   }
 
@@ -403,6 +463,8 @@ export class SessionStartInjector {
   private inspectBranchState(ctx: OmpContext | undefined): {
     compactionEpoch: string;
     alreadyInjectedOnBranch: boolean;
+    branchSessionStartContent: string | null;
+    branchPerTurnContents: string[];
   } {
     const entries = readBranchEntries(ctx);
     let lastCompactionIdx = -1;
@@ -418,17 +480,72 @@ export class SessionStartInjector {
         : "root";
     const entriesAfterCompaction =
       lastCompactionIdx >= 0 ? entries.slice(lastCompactionIdx + 1) : entries;
-    const alreadyInjectedOnBranch = entriesAfterCompaction.some((entry) => {
+    let alreadyInjectedOnBranch = false;
+    let branchSessionStartContent: string | null = null;
+    const branchPerTurnContents: string[] = [];
+    for (const entry of entriesAfterCompaction) {
       if (entry?.type !== "custom_message" || entry?.customType !== CORVUS_MEMORY_CUSTOM_TYPE) {
-        return false;
+        continue;
       }
-      const rawContent = entry.message?.content;
-      if (typeof rawContent === "string" && rawContent.startsWith("# Relevant memories")) {
-        return false;
+      const text = extractCustomMessageText(entry);
+      if (text?.startsWith("# Relevant memories")) {
+        branchPerTurnContents.push(text);
+        continue;
       }
-      return true;
-    });
-    return { compactionEpoch, alreadyInjectedOnBranch };
+      alreadyInjectedOnBranch = true;
+      if (text && branchSessionStartContent === null) {
+        branchSessionStartContent = text;
+      }
+    }
+    return {
+      compactionEpoch,
+      alreadyInjectedOnBranch,
+      branchSessionStartContent,
+      branchPerTurnContents,
+    };
+  }
+
+  getLastInjection(ctx: OmpContext | undefined): SessionInjectionRecord | null {
+    const sessionId = readSessionId(ctx);
+    if (!sessionId) {
+      return null;
+    }
+    const branch = this.inspectBranchState(ctx);
+    const dedupeKey = `${sessionId}:${branch.compactionEpoch}`;
+    const cached = this.epochInjections.get(dedupeKey);
+    if (cached) {
+      return {
+        ...cached,
+        ...(cached.scopes ? { scopes: [...cached.scopes] } : {}),
+        ...(cached.detectedStacks ? { detectedStacks: [...cached.detectedStacks] } : {}),
+        perTurnInjections: cached.perTurnInjections.map((item) => ({ ...item })),
+      };
+    }
+
+    if (!branch.alreadyInjectedOnBranch && branch.branchPerTurnContents.length === 0) {
+      return null;
+    }
+
+    const content = branch.branchSessionStartContent ?? "";
+    return {
+      source: "branch",
+      sessionId,
+      compactionEpoch: branch.compactionEpoch,
+      content,
+      retrievalId: null,
+      shownCount: content ? countRenderedMemoryBullets(content) : null,
+      notShownCount: null,
+      charCount: content.length,
+      maxChars: this.config.maxChars,
+      perTurnInjections: branch.branchPerTurnContents.map((ptContent) => ({
+        query: "",
+        content: ptContent,
+        retrievalId: null,
+        shownCount: countRenderedMemoryBullets(ptContent),
+        notShownCount: null,
+        maxChars: this.perTurnConfig.maxChars,
+      })),
+    };
   }
 
   private fetchSessionContext(
@@ -657,6 +774,38 @@ export class SessionStartInjector {
         this.citations.recordRetrieval(sessionId, data.retrieval_id, { memoryIds: shownIds });
       }
 
+      const ptRecord: PerTurnInjectionRecord = {
+        query: rawPrompt,
+        content: trimmed,
+        retrievalId: data.retrieval_id ?? null,
+        shownCount:
+          typeof data.shown_count === "number"
+            ? data.shown_count
+            : shownIds.length || countRenderedMemoryBullets(trimmed),
+        notShownCount: typeof data.not_shown_count === "number" ? data.not_shown_count : null,
+        maxChars: this.perTurnConfig.maxChars,
+        injectedAt: this.clock(),
+      };
+      const existing = this.epochInjections.get(dedupeKey);
+      if (existing) {
+        existing.perTurnInjections.push(ptRecord);
+      } else {
+        const branch = this.inspectBranchState(ctx);
+        const branchContent = branch.branchSessionStartContent ?? "";
+        this.epochInjections.set(dedupeKey, {
+          source: branchContent ? "branch" : "live",
+          sessionId,
+          compactionEpoch: branch.compactionEpoch,
+          content: branchContent,
+          retrievalId: null,
+          shownCount: branchContent ? countRenderedMemoryBullets(branchContent) : null,
+          notShownCount: null,
+          charCount: branchContent.length,
+          maxChars: this.config.maxChars,
+          perTurnInjections: [ptRecord],
+        });
+      }
+
       return {
         message: {
           customType: CORVUS_MEMORY_CUSTOM_TYPE,
@@ -737,6 +886,24 @@ export class SessionStartInjector {
       if (this.citations && typeof data.retrieval_id === "string" && data.retrieval_id.trim()) {
         this.citations.recordRetrieval(sessionId, data.retrieval_id, { memoryIds: shownIds });
       }
+
+      const scopes = stringListOrUndefined(data.scopes);
+      const detectedStacks = stringListOrUndefined(data.detected_stacks);
+      this.epochInjections.set(dedupeKey, {
+        source: "live",
+        sessionId,
+        compactionEpoch,
+        content: finalContent,
+        retrievalId: data.retrieval_id ?? null,
+        shownCount: typeof data.shown_count === "number" ? data.shown_count : shownIds.length,
+        notShownCount: typeof data.not_shown_count === "number" ? data.not_shown_count : null,
+        charCount: finalContent.length,
+        maxChars: this.config.maxChars,
+        ...(scopes !== undefined ? { scopes } : {}),
+        ...(detectedStacks !== undefined ? { detectedStacks } : {}),
+        injectedAt: this.clock(),
+        perTurnInjections: [],
+      });
 
       this.injectedSessions.add(sessionId);
       return {

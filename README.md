@@ -25,8 +25,10 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
   - Opt-in background capture dispatches `extract_turn` on main-session user messages and
     `checkpoint_compact` on compaction (`session_before_compact` / `session.compacting`) without
     blocking omp hooks.
-  - Registers `/corvus status`, `/corvus inject [status|on|off|preview [query]]`,
-    `/corvus capture [status|on|off]`, and `/corvus help`.
+  - Registers `/corvus status`, `/corvus inject [status|on|off|show|preview [query]]`,
+    `/corvus capture [status|on|off]`, and `/corvus help`, plus a quiet footer status pill and
+    dismissible `Alt+Shift+M` modal overlay to inspect hidden session-start and per-turn
+    injections without cluttering the chat transcript.
 - **Installer CLI** (`src/cli/`): Safely installs, checks status of, and uninstalls the managed
   extension directory under omp's extensions folder (`~/.omp/agent/extensions/corvus` by default,
   or `--dir <path>`), verifying ownership and file SHA-256 hashes via `manifest.json`.

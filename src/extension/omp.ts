@@ -27,6 +27,7 @@ export interface OmpSessionEntry {
   parentId?: string | null;
   timestamp?: string | number;
   customType?: string;
+  content?: string | OmpContentPart[];
   message?: OmpMessage;
 }
 
@@ -47,13 +48,52 @@ export interface OmpSessionManager {
   getHeader?: () => OmpSessionHeader | undefined;
 }
 
+export interface OmpCustomOverlayTui {
+  requestRender: () => void;
+  size?: () => { rows: number; columns: number };
+}
+
+export interface OmpTheme {
+  fg?: (color: string, text: string) => string;
+  bold?: (text: string) => string;
+  italic?: (text: string) => string;
+}
+
+export interface OmpCustomView {
+  render: (width: number) => string[];
+  handleInput?: (data: string) => void;
+  dispose?: () => void;
+}
+
+export interface OmpCustomOverlayOptions {
+  overlay?: boolean;
+  fullscreen?: boolean;
+  signal?: AbortSignal;
+}
+
+export type OmpCustomViewFactory<T = void> = (
+  tui: OmpCustomOverlayTui,
+  theme: OmpTheme | undefined,
+  keybindings: unknown,
+  done: (result: T) => void,
+) => OmpCustomView;
+
+export interface OmpShortcutDefinition {
+  description?: string;
+  handler: (ctx: OmpContext) => unknown;
+}
+
 export interface OmpContext {
   cwd?: string;
   mode?: string;
   hasUI?: boolean;
   ui?: {
     notify?: (message: string, level?: string) => void;
-    setStatus?: (key: string, text: string) => void;
+    setStatus?: (key: string, text: string | undefined) => void;
+    custom?: <T = void>(
+      factory: OmpCustomViewFactory<T>,
+      options?: OmpCustomOverlayOptions,
+    ) => Promise<T | undefined>;
   };
   agent?: OmpAgentInfo;
   model?: OmpModelInfo;
@@ -212,6 +252,7 @@ export interface OmpCommandRegistrar {
 export interface OmpExtensionAPI extends OmpToolRegistrar, OmpCommandRegistrar {
   on: (event: string, handler: (payload: OmpHookPayload, ctx: OmpContext) => unknown) => void;
   registerAssistantTextRenderer?: (renderer: OmpAssistantTextRenderer) => void;
+  registerShortcut?: (shortcut: string, definition: OmpShortcutDefinition) => void;
   pi?: {
     VERSION?: string;
   };
@@ -379,6 +420,17 @@ export class OmpHost {
     }
     this.warnedChannels.add(channel);
     this.emitWarning(message);
+  }
+
+  setStatus(ctx: OmpContext | undefined, key: string, text: string | undefined): void {
+    if (!ctx?.hasUI || isSubagentContext(ctx) || typeof ctx.ui?.setStatus !== "function") {
+      return;
+    }
+    try {
+      ctx.ui.setStatus(key, text);
+    } catch {
+      // Ignore host UI setStatus errors.
+    }
   }
 
   emitCommandOutput(

@@ -27,7 +27,8 @@
 - `src/constants.ts`: Single source of truth for `CORVUS_VERSION`, `OWNER_MARKER`, and
   `MANAGED_EXTENSION_DIR_NAME`.
 - `src/extension/`: Runtime extension files (`index.ts`, `omp.ts`, `mapper.ts`, `sink.ts`, `config.ts`,
-  `bridge.ts`, `tools.ts`, `session-start.ts`, `commands.ts`) copied into omp's extensions
+  `bridge.ts`, `citations.ts`, `auto-capture.ts`, `tools.ts`, `session-start.ts`, `overlay.ts`,
+  `commands.ts`) copied into omp's extensions
   directory by the installer. Must remain self-contained with only relative imports between
   those files and Node/Bun built-ins.
 - `src/cli/`: Installer CLI (`install`, `status`, `uninstall`).

@@ -20,6 +20,13 @@ import {
   OmpHost,
   readSessionRef,
 } from "./omp.ts";
+import {
+  CORVUS_INSPECT_SHORTCUT_LABEL,
+  formatCorvusStatusBadge,
+  formatOverlayDocumentText,
+  openInjectionOverlay,
+  resolveInspectionDocument,
+} from "./overlay.ts";
 import type {
   PerTurnPreviewResult,
   SessionStartInjector,
@@ -39,6 +46,7 @@ export interface CommandRegistrationOptions {
   host?: OmpHost;
   disabledReason?: string;
   statusTimeoutMs?: number;
+  onStatusSync?: (ctx: OmpContext | undefined) => void;
 }
 
 const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
@@ -49,6 +57,10 @@ const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
   },
   { value: "inject on", label: "inject on — Enable memory injection for this session" },
   { value: "inject off", label: "inject off — Disable memory injection for this session" },
+  {
+    value: "inject show",
+    label: `inject show — Inspect injected or upcoming memories (${CORVUS_INSPECT_SHORTCUT_LABEL})`,
+  },
   {
     value: "inject preview",
     label: "inject preview [query] — Preview session-start & optional per-turn recall",
@@ -75,6 +87,7 @@ export function formatCorvusUsage(): string {
     "  /corvus inject status    Show session-start injection and per-turn recall state",
     "  /corvus inject on        Enable memory injection for this session only",
     "  /corvus inject off       Disable memory injection for this session only",
+    `  /corvus inject show      Inspect injected (or upcoming) session-start memories (${CORVUS_INSPECT_SHORTCUT_LABEL})`,
     "  /corvus inject preview [query]  Preview session-start memories, stack scopes, and optional per-turn recall",
     "  /corvus capture status   Show background auto-capture state",
     "  /corvus capture on       Enable background auto-capture for this session only",
@@ -393,6 +406,19 @@ export function buildCorvusCommand(
           const content = `Unknown /corvus inject arguments: ${tokens.slice(1).join(" ")}\n\n${formatCorvusUsage()}`;
           return emitOutput(host, pi, ctx, content, "corvus: unknown inject arguments", "warning");
         }
+        if (action === "show") {
+          const opened = await openInjectionOverlay(ctx, options.injector, {
+            disabledReason: options.disabledReason,
+          });
+          if (opened) {
+            return { content: "" };
+          }
+          const doc = await resolveInspectionDocument(ctx, options.injector, {
+            disabledReason: options.disabledReason,
+          });
+          const text = formatOverlayDocumentText(doc);
+          return emitOutput(host, pi, ctx, text, `${doc.title}: ${doc.subtitle}`, doc.tone);
+        }
         if (action === "status") {
           const session = readSessionRef(ctx);
           const snap = options.injector
@@ -418,15 +444,24 @@ export function buildCorvusCommand(
             `Use \`corvus install --${next ? "session-start-injection" : "no-session-start-injection"}\` to persist across sessions.`,
             ...formatInjectionSection(snap),
           ].join("\n");
-          return emitOutput(
+          const result = emitOutput(
             host,
             pi,
             ctx,
             content,
             `corvus inject: ${next ? "enabled" : "disabled"} (in-session)`,
             "info",
-            `corvus: inject:${next ? "on" : "off"}`,
           );
+          if (options.onStatusSync) {
+            options.onStatusSync(ctx);
+          } else {
+            host.setStatus(
+              ctx,
+              CORVUS_COMMAND_NAME,
+              formatCorvusStatusBadge(options.injector, ctx),
+            );
+          }
+          return result;
         }
         const content = `Unknown /corvus inject subcommand: ${tokens[1]}\n\n${formatCorvusUsage()}`;
         return emitOutput(
