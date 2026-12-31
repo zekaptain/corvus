@@ -58,3 +58,8 @@ bun run src/cli/index.ts install [--dir PATH] [--mem PATH] [--home PATH] [--port
 bun run src/cli/index.ts status [--dir PATH] [--json]
 bun run src/cli/index.ts uninstall [--dir PATH]
 ```
+
+## License
+
+Corvus is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+This license grants no rights to the memories or session data you store with Corvus.
