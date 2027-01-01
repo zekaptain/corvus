@@ -1,11 +1,11 @@
-import { describe, it } from "bun:test";
-import { strict as assert } from "node:assert";
+import { describe, expect, test } from "bun:test";
 import {
   type Camera3D,
   GraphFramebuffer,
   INK_RAMP,
   bayerThreshold,
   ditherInk,
+  formatFgSgr,
   resolveColorDepth,
   stripAnsi,
   visibleWidth,
@@ -22,36 +22,51 @@ function makeCamera(overrides: Partial<Camera3D> = {}): Camera3D {
   };
 }
 
-describe("graph-raster 3D Bayer framebuffer", () => {
-  it("computes 4x4 Bayer thresholds in (0, 1) and dithers across INK_RAMP", () => {
-    const seen = new Set<number>();
-    for (let y = 0; y < 4; y += 1) {
-      for (let x = 0; x < 4; x += 1) {
-        const t = bayerThreshold(x, y);
-        assert.ok(t > 0 && t < 1, `threshold out of range: ${t}`);
-        seen.add(t);
-      }
-    }
-    assert.equal(seen.size, 16);
-    assert.equal(ditherInk(0, 0, 0), INK_RAMP[0]);
-    assert.equal(ditherInk(1, 0, 0), INK_RAMP[INK_RAMP.length - 1]);
+const ESC = "\x1b";
+const TRUECOLOR_SGR_RE = new RegExp(`${ESC}\\[(?:1;)?38;2;(\\d+);(\\d+);(\\d+)m`, "g");
+const ANSI_256_SGR_RE = new RegExp(`${ESC}\\[(?:1;)?38;5;`);
+const ANSI_16_SGR_RE = new RegExp(`${ESC}\\[(?:1;)?(?:3[0-7]|9[0-7])m`);
 
-    // Mid-tone dithers across multiple adjacent glyphs over a 4x4 tile.
-    const midGlyphs = new Set<string>();
-    for (let y = 0; y < 4; y += 1) {
-      for (let x = 0; x < 4; x += 1) {
-        midGlyphs.add(ditherInk(0.52, x, y));
+function extractRgbTriplets(line: string): Array<[number, number, number]> {
+  return [...line.matchAll(TRUECOLOR_SGR_RE)].map((m) => [
+    Number(m[1]),
+    Number(m[2]),
+    Number(m[3]),
+  ]);
+}
+
+describe("graph-raster", () => {
+  describe("Bayer dithering", () => {
+    test("computes 16 distinct 4x4 thresholds in (0, 1) and dithers across INK_RAMP", () => {
+      const seen = new Set<number>();
+      for (let y = 0; y < 4; y += 1) {
+        for (let x = 0; x < 4; x += 1) {
+          const t = bayerThreshold(x, y);
+          expect(t).toBeGreaterThan(0);
+          expect(t).toBeLessThan(1);
+          seen.add(t);
+        }
       }
-    }
-    assert.ok(midGlyphs.size >= 2);
+      expect(seen.size).toBe(16);
+      expect(ditherInk(0, 0, 0)).toBe(INK_RAMP[0]);
+      expect(ditherInk(1, 0, 0)).toBe(INK_RAMP[INK_RAMP.length - 1]);
+
+      const midGlyphs = new Set<string>();
+      for (let y = 0; y < 4; y += 1) {
+        for (let x = 0; x < 4; x += 1) {
+          midGlyphs.add(ditherInk(0.52, x, y));
+        }
+      }
+      expect(midGlyphs.size).toBeGreaterThanOrEqual(2);
+    });
   });
 
-  it("projects orbs, rings, arcs, cards, and collision-checked labels with strict width and ANSI resets", () => {
-    for (const [width, height] of [
-      [32, 12],
-      [80, 24],
-      [132, 38],
-    ] as const) {
+  describe("projection and compositing", () => {
+    test.for([
+      { width: 32, height: 12 },
+      { width: 80, height: 24 },
+      { width: 132, height: 38 },
+    ])("clamps row width and ANSI resets at $width by $height", ({ width, height }) => {
       const fb = new GraphFramebuffer({
         width,
         height,
@@ -90,150 +105,124 @@ describe("graph-raster 3D Bayer framebuffer", () => {
           textRgb: [234, 242, 252],
         },
       );
-      // Two overlapping labels at the same coordinate: higher priority must win.
       fb.drawScreenLabel(width * 0.5, 1, 1.0, "LOW_PRIORITY_LABEL", [180, 180, 180], 5, false);
       fb.drawScreenLabel(width * 0.5, 1, 1.0, "HIGH_PRIORITY", [255, 255, 255], 95, true);
 
       const lines = fb.toLines();
-      assert.equal(lines.length, height);
+      expect(lines).toHaveLength(height);
       for (const line of lines) {
-        assert.equal(
-          visibleWidth(line),
-          width,
-          `row width mismatch for ${width}x${height}: got ${visibleWidth(line)}`,
-        );
+        expect(visibleWidth(line)).toBe(width);
         if (line.includes("\x1b[")) {
-          assert.ok(line.endsWith("\x1b[0m"), "styled row must end with SGR reset");
+          expect(line.endsWith("\x1b[0m")).toBe(true);
         }
       }
 
       const plainAll = lines.map(stripAnsi).join("\n");
-      assert.ok(plainAll.includes("HIGH_PRIORITY"));
-      assert.ok(!plainAll.includes("LOW_PRIORITY_LABEL"));
-      assert.ok(plainAll.includes("corvus"));
-    }
-  });
-
-  it("supports truecolor, 256-color, 16-color, and plain ASCII fallback based on theme.depth", () => {
-    assert.equal(resolveColorDepth(undefined), "truecolor");
-    assert.equal(resolveColorDepth({ depth: "256" }), "256");
-    assert.equal(resolveColorDepth({ depth: "16" }), "16");
-    assert.equal(resolveColorDepth({ depth: "plain" }), "plain");
-
-    const renderWith = (depth: string): string => {
-      const fb = new GraphFramebuffer({
-        width: 40,
-        height: 12,
-        camera: makeCamera(),
-        theme: { depth, dark: true },
-      });
-      fb.drawOrb([0, 0, 0], 0.6, [84, 244, 142], 0.9);
-      return fb.toLines().join("\n");
-    };
-
-    const tc = renderWith("truecolor");
-    assert.ok(tc.includes("\x1b[38;2;") || tc.includes("\x1b[1;38;2;"));
-
-    const c256 = renderWith("256");
-    assert.ok(c256.includes("\x1b[38;5;") || c256.includes("\x1b[1;38;5;"));
-    assert.ok(!c256.includes("38;2;"));
-
-    const plain = renderWith("plain");
-    assert.ok(!plain.includes("\x1b["), "plain mode must emit zero ANSI escapes");
-    assert.ok(/[.,:;\-~=+*#%@]/.test(plain), "plain mode still renders Bayer ASCII shading");
-  });
-
-  it("respects Z-buffer occlusion so nearer orbs overwrite farther ones", () => {
-    const fb = new GraphFramebuffer({
-      width: 40,
-      height: 14,
-      camera: makeCamera({ pitch: 0, distance: 6 }),
-      theme: { depth: "truecolor", dark: true },
+      expect(plainAll).toContain("HIGH_PRIORITY");
+      expect(plainAll).not.toContain("LOW_PRIORITY_LABEL");
+      expect(plainAll).toContain("corvus");
     });
-    // Far orb at z = -1 (red), near orb directly in front at z = +2 (green).
-    fb.drawOrb([0, 0, -1], 0.55, [250, 40, 40], 0.4);
-    fb.drawOrb([0, 0, 2], 0.55, [40, 250, 80], 0.4);
-    const centerLine = fb.toLines()[7];
-    // Near green orb should dominate the center row instead of being overwritten by red.
-    assert.ok(centerLine.includes("\x1b["));
-    assert.ok(!centerLine.includes(";250;40;40m"));
-  });
 
-  it("keeps drawStaticCard border and text positions 100% invariant across shimmerPhase while occluding background labels", () => {
-    const phases = [0, 0.75, 1.9, 3.4];
-    const plainFrames: string[] = [];
-    const rawFrames: string[] = [];
-
-    for (const phase of phases) {
-      const fb = new GraphFramebuffer({
-        width: 72,
-        height: 20,
-        camera: makeCamera(),
+    test("keeps nearer orb visible when a farther orb is drawn later", () => {
+      const redOnly = new GraphFramebuffer({
+        width: 40,
+        height: 14,
+        camera: makeCamera({ pitch: 0, distance: 6 }),
         theme: { depth: "truecolor", dark: true },
       });
-      fb.drawOrb([0, 0, 0], 0.5, [84, 244, 142], 0.8);
-      // Background label inside card rect at depth > 0.25 must be occluded.
-      fb.drawScreenLabel(36, 10, 2.5, "SHOULD_BE_OCCLUDED", [255, 100, 100], 99, true);
-      // Label outside card rect remains visible.
-      fb.drawScreenLabel(36, 1, 2.5, "OUTSIDE_VISIBLE", [200, 220, 240], 90, false);
+      redOnly.drawOrb([0, 0, -1], 0.55, [250, 40, 40], 0.4);
+      const redPixels = extractRgbTriplets(redOnly.toLines()[7]);
+      expect(redPixels.length).toBeGreaterThan(0);
+      expect(redPixels.some(([r, g]) => r > g * 1.5)).toBe(true);
 
-      fb.drawStaticCard(
-        {
-          title: "corvus-long-entity-title",
-          subtitle: "SERVICE · 4 rels",
-          badge: "ENTITY",
-          lines: [
-            "Scope: corvus  |  Mentions: 4",
-            "• (corvus) --[queries]--> (mem-bridge)",
-            "  imp=0.90 conf=0.95",
-          ],
-          footer: "↑/↓ scroll · Esc close",
-          accentRgb: [84, 244, 142],
-        },
-        { left: 10, top: 4, width: 52, height: 13 },
-        {
-          baseRgb: [20, 28, 44],
-          borderRgb: [96, 146, 186],
-          textRgb: [234, 242, 252],
-          mutedRgb: [146, 166, 194],
-        },
-        phase,
-      );
+      const occluded = new GraphFramebuffer({
+        width: 40,
+        height: 14,
+        camera: makeCamera({ pitch: 0, distance: 6 }),
+        theme: { depth: "truecolor", dark: true },
+      });
+      // Draw near green orb first, then far red orb second to prove Z-buffer rejects red.
+      occluded.drawOrb([0, 0, 2], 0.55, [40, 250, 80], 0.4);
+      occluded.drawOrb([0, 0, -1], 0.55, [250, 40, 40], 0.4);
+      const occludedPixels = extractRgbTriplets(occluded.toLines()[7]);
+      expect(occludedPixels.length).toBeGreaterThan(0);
+      expect(occludedPixels.some(([r, g]) => g > r * 1.5)).toBe(true);
+      expect(occludedPixels.some(([r, g]) => r > g * 1.5)).toBe(false);
+    });
 
-      const lines = fb.toLines();
-      assert.equal(lines.length, 20);
-      for (const line of lines) {
-        assert.equal(visibleWidth(line), 72);
-        if (line.includes("\x1b[")) {
-          assert.ok(line.endsWith("\x1b[0m"));
+    test("keeps drawStaticCard stationary across shimmer phases and occludes background labels", () => {
+      const phases = [0, 0.75, 1.9, 3.4];
+      const plainFrames: string[] = [];
+      const rawFrames: string[] = [];
+
+      for (const phase of phases) {
+        const fb = new GraphFramebuffer({
+          width: 72,
+          height: 20,
+          camera: makeCamera(),
+          theme: { depth: "truecolor", dark: true },
+        });
+        fb.drawOrb([0, 0, 0], 0.5, [84, 244, 142], 0.8);
+        fb.drawScreenLabel(36, 10, 2.5, "SHOULD_BE_OCCLUDED", [255, 100, 100], 99, true);
+        fb.drawScreenLabel(36, 1, 2.5, "OUTSIDE_VISIBLE", [200, 220, 240], 90, false);
+
+        fb.drawStaticCard(
+          {
+            title: "corvus-long-entity-title",
+            subtitle: "SERVICE · 4 rels",
+            badge: "ENTITY",
+            lines: [
+              "Scope: corvus  |  Mentions: 4",
+              "• (corvus) --[queries]--> (mem-bridge)",
+              "  imp=0.90 conf=0.95",
+            ],
+            footer: "↑/↓ scroll · Esc close",
+            accentRgb: [84, 244, 142],
+          },
+          { left: 10, top: 4, width: 52, height: 13 },
+          {
+            baseRgb: [20, 28, 44],
+            borderRgb: [96, 146, 186],
+            textRgb: [234, 242, 252],
+            mutedRgb: [146, 166, 194],
+          },
+          phase,
+        );
+
+        const lines = fb.toLines();
+        expect(lines).toHaveLength(20);
+        for (const line of lines) {
+          expect(visibleWidth(line)).toBe(72);
+          if (line.includes("\x1b[")) {
+            expect(line.endsWith("\x1b[0m")).toBe(true);
+          }
         }
+        const plain = lines.map(stripAnsi).join("\n");
+        expect(plain).toContain("╭");
+        expect(plain).toContain("╯");
+        expect(plain).toContain("corvus-long-entity-title");
+        expect(plain).toContain("[ENTITY]");
+        expect(plain).toContain("OUTSIDE_VISIBLE");
+        expect(plain).not.toContain("SHOULD_BE_OCCLUDED");
+
+        plainFrames.push(plain);
+        rawFrames.push(lines.join("\n"));
       }
-      const plain = lines.map(stripAnsi).join("\n");
-      assert.ok(plain.includes("╭"));
-      assert.ok(plain.includes("╯"));
-      assert.ok(plain.includes("corvus-long-entity-title"));
-      assert.ok(plain.includes("[ENTITY]"));
-      assert.ok(plain.includes("OUTSIDE_VISIBLE"));
-      assert.ok(!plain.includes("SHOULD_BE_OCCLUDED"));
 
-      plainFrames.push(plain);
-      rawFrames.push(lines.join("\n"));
-    }
+      for (let i = 1; i < plainFrames.length; i += 1) {
+        expect(plainFrames[i]).toBe(plainFrames[0]);
+      }
+      expect(rawFrames[0]).not.toBe(rawFrames[2]);
+    });
 
-    // Every character cell across the entire frame is stationary across shimmer phases.
-    for (let i = 1; i < plainFrames.length; i += 1) {
-      assert.equal(plainFrames[i], plainFrames[0]);
-    }
-    // Perimeter shimmer changes the ANSI color sequence on the border.
-    assert.notEqual(rawFrames[0], rawFrames[2]);
-  });
-
-  it("renders drawCosmicBackdrop with jittered + starfield, distant galaxies, and drawStipplePoint invariants", () => {
-    for (const dark of [true, false]) {
-      for (const [width, height] of [
-        [68, 20],
-        [116, 32],
-      ] as const) {
+    test.for([
+      { dark: true, width: 68, height: 20 },
+      { dark: true, width: 116, height: 32 },
+      { dark: false, width: 68, height: 20 },
+      { dark: false, width: 116, height: 32 },
+    ])(
+      "renders cosmic backdrop with jittered stars (dark=$dark, $width x $height)",
+      ({ dark, width, height }) => {
         const fb = new GraphFramebuffer({
           width,
           height,
@@ -245,23 +234,19 @@ describe("graph-raster 3D Bayer framebuffer", () => {
         fb.drawStipplePoint([-1.8, -0.1, -1.4], [248, 194, 84], true);
 
         const lines = fb.toLines();
-        assert.equal(lines.length, height);
+        expect(lines).toHaveLength(height);
         for (const line of lines) {
-          assert.equal(visibleWidth(line), width);
+          expect(visibleWidth(line)).toBe(width);
           if (line.includes("\x1b[")) {
-            assert.ok(line.endsWith("\x1b[0m"));
+            expect(line.endsWith("\x1b[0m")).toBe(true);
           }
         }
         const plainRows = lines.map(stripAnsi);
         const plain = plainRows.join("\n");
-        assert.ok(plain.includes("+"), "cosmic backdrop should emit + stars");
-        assert.ok(
-          /[·.,:+*]/.test(plain),
-          "cosmic backdrop should emit starfield and galaxy stipple",
-        );
-        assert.ok(/[·◦]/.test(plain), "stipple points should emit orbital markers");
+        expect(plain).toContain("+");
+        expect(plain).toMatch(/[·.,:+*]/);
+        expect(plain).toMatch(/[·◦]/);
 
-        // Verify `+` stars are randomly jittered rather than locked to a rigid grid.
         const modX = new Set<number>();
         const modY = new Set<number>();
         plainRows.forEach((row, y) => {
@@ -272,50 +257,83 @@ describe("graph-raster 3D Bayer framebuffer", () => {
             }
           }
         });
-        assert.ok(
-          modX.size >= 3,
-          `expected randomly offset + stars in X, got ${modX.size} mod buckets`,
-        );
-        assert.ok(
-          modY.size >= 3,
-          `expected randomly offset + stars in Y, got ${modY.size} mod buckets`,
-        );
-      }
-    }
+        expect(modX.size).toBeGreaterThanOrEqual(3);
+        expect(modY.size).toBeGreaterThanOrEqual(3);
+      },
+    );
   });
 
-  it("emits diffed SGR without redundant resets between adjacent non-bold colors, resetting cleanly when leaving bold", () => {
-    const fb = new GraphFramebuffer({
-      width: 20,
-      height: 6,
-      camera: makeCamera(),
-      theme: { depth: "truecolor", dark: true },
+  describe("color depth and SGR output", () => {
+    test.for([
+      { label: "default", theme: undefined, expected: "truecolor" },
+      { label: "256", theme: { depth: "256" }, expected: "256" },
+      { label: "16", theme: { depth: "16" }, expected: "16" },
+      { label: "plain", theme: { depth: "plain" }, expected: "plain" },
+    ])("resolves $label theme to $expected color depth", ({ theme, expected }) => {
+      expect(resolveColorDepth(theme)).toBe(expected);
     });
-    // Row 2: three adjacent non-bold colored cells (no intermediate \x1b[0m allowed).
-    fb.putCell(2, 2, 1, "a", [200, 40, 40], false);
-    fb.putCell(3, 2, 1, "b", [40, 200, 40], false);
-    fb.putCell(4, 2, 1, "c", [40, 40, 200], false);
 
-    // Row 3: bold cell followed immediately by non-bold cell (must emit \x1b[0m when leaving bold).
-    fb.putCell(2, 3, 1, "X", [255, 255, 255], true);
-    fb.putCell(3, 3, 1, "y", [120, 180, 240], false);
+    test("renders truecolor, 256-color, 16-color, and plain ASCII fallback", () => {
+      const renderWith = (depth: string): string => {
+        const fb = new GraphFramebuffer({
+          width: 40,
+          height: 12,
+          camera: makeCamera(),
+          theme: { depth, dark: true },
+        });
+        fb.drawOrb([0, 0, 0], 0.6, [84, 244, 142], 0.9);
+        return fb.toLines().join("\n");
+      };
 
-    const lines = fb.toLines();
-    const row2 = lines[2];
-    const row3 = lines[3];
+      const tc = renderWith("truecolor");
+      expect(extractRgbTriplets(tc).length).toBeGreaterThan(0);
 
-    assert.equal(visibleWidth(row2), 20);
-    assert.ok(row2.endsWith("\x1b[0m"));
-    assert.ok(
-      row2.includes("a\x1b[38;2;40;200;40mb\x1b[38;2;40;40;200mc"),
-      `expected diffed SGR without intermediate reset, got: ${JSON.stringify(row2)}`,
-    );
+      const c256 = renderWith("256");
+      expect(c256).toMatch(ANSI_256_SGR_RE);
+      expect(c256).not.toContain("38;2;");
 
-    assert.equal(visibleWidth(row3), 20);
-    assert.ok(row3.endsWith("\x1b[0m"));
-    assert.ok(
-      row3.includes("\x1b[1;38;2;255;255;255mX\x1b[0m\x1b[38;2;120;180;240my"),
-      `expected reset when leaving bold, got: ${JSON.stringify(row3)}`,
-    );
+      const c16 = renderWith("16");
+      expect(c16).toMatch(ANSI_16_SGR_RE);
+      expect(c16).not.toContain("38;2;");
+      expect(c16).not.toContain("38;5;");
+
+      const plain = renderWith("plain");
+      expect(plain).not.toContain("\x1b[");
+      expect(plain).toMatch(/[.,:;\-~=+*#%@]/);
+    });
+
+    test("maps bright and dim RGB into ANSI-16 codes via formatFgSgr", () => {
+      expect(formatFgSgr([220, 40, 40], "16", false)).toBe("\x1b[91m");
+      expect(formatFgSgr([120, 30, 30], "16", false)).toBe("\x1b[31m");
+      expect(formatFgSgr([40, 220, 40], "16", true)).toBe("\x1b[1;92m");
+      expect(formatFgSgr([120, 120, 120], "plain", true)).toBe("");
+    });
+
+    test("diffs adjacent non-bold SGR and resets when leaving bold", () => {
+      const fb = new GraphFramebuffer({
+        width: 20,
+        height: 6,
+        camera: makeCamera(),
+        theme: { depth: "truecolor", dark: true },
+      });
+      fb.putCell(2, 2, 1, "a", [200, 40, 40], false);
+      fb.putCell(3, 2, 1, "b", [40, 200, 40], false);
+      fb.putCell(4, 2, 1, "c", [40, 40, 200], false);
+
+      fb.putCell(2, 3, 1, "X", [255, 255, 255], true);
+      fb.putCell(3, 3, 1, "y", [120, 180, 240], false);
+
+      const lines = fb.toLines();
+      const row2 = lines[2];
+      const row3 = lines[3];
+
+      expect(visibleWidth(row2)).toBe(20);
+      expect(row2.endsWith("\x1b[0m")).toBe(true);
+      expect(row2).toContain("a\x1b[38;2;40;200;40mb\x1b[38;2;40;40;200mc");
+
+      expect(visibleWidth(row3)).toBe(20);
+      expect(row3.endsWith("\x1b[0m")).toBe(true);
+      expect(row3).toContain("\x1b[1;38;2;255;255;255mX\x1b[0m\x1b[38;2;120;180;240my");
+    });
   });
 });

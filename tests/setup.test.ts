@@ -1,5 +1,4 @@
-import { describe, it } from "bun:test";
-import assert from "node:assert/strict";
+import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
 import type { CommandResult, DoctorReport } from "../src/cli/doctor.ts";
@@ -136,8 +135,7 @@ function createHarness(initial: Partial<FakeSetupState> = {}) {
         const sep = args.indexOf("--");
         const cmd = args[sep + 1];
         const cmdArgs = args.slice(sep + 2);
-        const res = runCommand(cmd, cmdArgs);
-        return res;
+        return runCommand(cmd, cmdArgs);
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     },
@@ -337,245 +335,266 @@ function createHarness(initial: Partial<FakeSetupState> = {}) {
 }
 
 describe("corvus setup", () => {
-  it("completes a fresh 6-step setup with --yes (uv bootstrap, mem install, init, service, legacy cleanup, preset full)", async () => {
-    const h = createHarness({
-      yes: true,
-      legacyState: "unmodified",
-      smokeFailCount: 2,
+  describe("happy path and idempotency", () => {
+    test("completes fresh 6-step setup with --yes", async () => {
+      const h = createHarness({
+        yes: true,
+        legacyState: "unmodified",
+        smokeFailCount: 2,
+      });
+
+      const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
+      expect(result.ok).toBe(true);
+      expect(result.exitCode).toBe(0);
+      expect(result.preset).toBe("full");
+      expect(result.mem).toBe(FAKE_MEM);
+      expect(h.shellCalls).toHaveLength(1);
+      expect(h.shellCalls[0]).toMatch(/astral\.sh\/uv\/install\.sh/);
+      expect(h.calls.some((c) => c.includes("uv tool install agent-memory"))).toBe(true);
+      expect(h.calls.some((c) => c.includes("init"))).toBe(true);
+      expect(h.calls.some((c) => c.includes("service install"))).toBe(true);
+      expect(h.calls.some((c) => c.includes("service start"))).toBe(true);
+      expect(h.sleepCalls).toEqual([500, 500]);
+      expect(h.calls.some((c) => c.includes(`extension uninstall --dir ${FAKE_EXT_DIR}`))).toBe(
+        true,
+      );
+      expect(h.installCalls).toHaveLength(1);
+      expect(h.installCalls[0].preset).toBe("full");
+      expect(h.installCalls[0].mem).toBe(FAKE_MEM);
+      expect(h.prompts).toHaveLength(0);
     });
 
-    const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
-    assert.equal(result.ok, true);
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.preset, "full");
-    assert.equal(result.mem, FAKE_MEM);
-    assert.equal(h.shellCalls.length, 1);
-    assert.match(h.shellCalls[0], /astral\.sh\/uv\/install\.sh/);
-    assert.ok(h.calls.some((c) => c.includes("uv tool install agent-memory")));
-    assert.ok(h.calls.some((c) => c.includes("init")));
-    assert.ok(h.calls.some((c) => c.includes("service install")));
-    assert.ok(h.calls.some((c) => c.includes("service start")));
-    assert.deepEqual(h.sleepCalls, [500, 500]);
-    assert.ok(h.calls.some((c) => c.includes(`extension uninstall --dir ${FAKE_EXT_DIR}`)));
-    assert.equal(h.installCalls.length, 1);
-    assert.equal(h.installCalls[0].preset, "full");
-    assert.equal(h.installCalls[0].mem, FAKE_MEM);
-    assert.equal(h.prompts.length, 0);
-  });
-
-  it("is idempotent on an already-configured machine", async () => {
-    const h = createHarness({
-      yes: true,
-      hasMemOnPath: true,
-      hasLedger: true,
-      serviceInstalled: true,
-      serviceRunning: true,
-      legacyState: "absent",
-      installAction: "unchanged",
-    });
-
-    const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
-    assert.equal(result.ok, true);
-    assert.equal(result.exitCode, 0);
-    assert.equal(h.shellCalls.length, 0);
-    assert.ok(!h.calls.some((c) => c.includes("tool install")));
-    assert.ok(!h.calls.some((c) => c.includes(" init")));
-    assert.ok(!h.calls.some((c) => c.includes("service install")));
-    assert.ok(!h.calls.some((c) => c.includes("service start")));
-    assert.ok(!h.calls.some((c) => c.includes("extension uninstall")));
-    assert.equal(result.steps.find((s) => s.id === "ledger")?.status, "skipped");
-    assert.equal(result.steps.find((s) => s.id === "service")?.status, "ok");
-    assert.equal(result.steps.find((s) => s.id === "install")?.status, "ok");
-  });
-
-  it("fails cleanly before making any changes when omp is missing", async () => {
-    const h = createHarness({ hasOmp: false, yes: true });
-    const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
-    assert.equal(result.ok, false);
-    assert.equal(result.exitCode, 1);
-    assert.equal(result.steps.length, 1);
-    assert.equal(result.steps[0].id, "omp");
-    assert.match(h.err.join("\n"), /omp executable not found/);
-    assert.match(h.out.join("\n"), /https:\/\/omp\.sh/);
-    assert.equal(h.shellCalls.length, 0);
-    assert.equal(h.installCalls.length, 0);
-  });
-
-  it("exits cleanly with manual instructions when user declines uv or mem install", async () => {
-    const declineUv = createHarness({
-      isTTY: true,
-      yes: false,
-      confirmAnswers: [false],
-    });
-    const rUv = await runSetup({ dir: FAKE_EXT_DIR }, declineUv.deps);
-    assert.equal(rUv.exitCode, 0);
-    assert.equal(declineUv.shellCalls.length, 0);
-    assert.match(declineUv.out.join("\n"), /astral\.sh\/uv\/install\.sh/);
-    assert.match(declineUv.out.join("\n"), /uv tool install agent-memory/);
-
-    const declineMem = createHarness({
-      isTTY: true,
-      yes: false,
-      hasUv: true,
-      confirmAnswers: [false],
-    });
-    const rMem = await runSetup({ dir: FAKE_EXT_DIR }, declineMem.deps);
-    assert.equal(rMem.exitCode, 0);
-    assert.ok(!declineMem.calls.some((c) => c.includes("tool install")));
-    assert.match(declineMem.out.join("\n"), /uv tool install agent-memory/);
-
-    // Non-TTY without --yes refuses to mutate and exits non-zero
-    const nonTty = createHarness({
-      isTTY: false,
-      yes: false,
-      hasUv: false,
-    });
-    const rNonTty = await runSetup({ dir: FAKE_EXT_DIR }, nonTty.deps);
-    assert.equal(rNonTty.exitCode, 1);
-    assert.equal(nonTty.shellCalls.length, 0);
-  });
-
-  it("supports --dry-run without running mutating commands or installing", async () => {
-    const h = createHarness({
-      hasMemHomebrew: false,
-      legacyState: "absent",
-    });
-    const result = await runSetup({ dryRun: true, dir: FAKE_EXT_DIR }, h.deps);
-    assert.equal(result.ok, true);
-    assert.equal(result.dryRun, true);
-    assert.equal(h.shellCalls.length, 0);
-    assert.equal(h.installCalls.length, 0);
-    assert.ok(!h.calls.some((c) => c.includes("service install") || c.includes(" init")));
-    assert.match(h.out.join("\n"), /\[dry-run\]/);
-  });
-
-  it("handles unmodified, config-differs, modified, foreign, and symlink legacy siblings safely", async () => {
-    // config.json differs only (source files byte-identical) -> allowed to remove
-    const differs = createHarness({
-      yes: true,
-      hasMemOnPath: true,
-      hasLedger: true,
-      serviceInstalled: true,
-      serviceRunning: true,
-      legacyState: "differs-config",
-    });
-    const rDiff = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, differs.deps);
-    assert.equal(rDiff.ok, true);
-    assert.ok(differs.calls.some((c) => c.includes("extension uninstall")));
-
-    // modified source file -> REFUSE removal even with --yes
-    for (const badState of ["modified", "foreign", "symlink"] as const) {
+    test("is idempotent on an already-configured machine", async () => {
       const h = createHarness({
         yes: true,
         hasMemOnPath: true,
         hasLedger: true,
         serviceInstalled: true,
         serviceRunning: true,
-        legacyState: badState,
+        legacyState: "absent",
+        installAction: "unchanged",
+      });
+
+      const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
+      expect(result.ok).toBe(true);
+      expect(result.exitCode).toBe(0);
+      expect(h.shellCalls).toHaveLength(0);
+      expect(h.calls.some((c) => c.includes("tool install"))).toBe(false);
+      expect(h.calls.some((c) => c.includes(" init"))).toBe(false);
+      expect(h.calls.some((c) => c.includes("service install"))).toBe(false);
+      expect(h.calls.some((c) => c.includes("service start"))).toBe(false);
+      expect(h.calls.some((c) => c.includes("extension uninstall"))).toBe(false);
+      expect(result.steps.find((s) => s.id === "ledger")?.status).toBe("skipped");
+      expect(result.steps.find((s) => s.id === "service")?.status).toBe("ok");
+      expect(result.steps.find((s) => s.id === "install")?.status).toBe("ok");
+    });
+
+    test("supports --dry-run without running mutating commands", async () => {
+      const h = createHarness({
+        hasMemHomebrew: false,
+        legacyState: "absent",
+      });
+      const result = await runSetup({ dryRun: true, dir: FAKE_EXT_DIR }, h.deps);
+      expect(result.ok).toBe(true);
+      expect(result.dryRun).toBe(true);
+      expect(h.shellCalls).toHaveLength(0);
+      expect(h.installCalls).toHaveLength(0);
+      expect(h.calls.some((c) => c.includes("service install") || c.includes(" init"))).toBe(false);
+      expect(h.out.join("\n")).toMatch(/\[dry-run\]/);
+    });
+
+    test("handles older mem without service and Homebrew fallback", async () => {
+      const h = createHarness({
+        yes: true,
+        hasMemHomebrew: true,
+        hasLedger: true,
+        serviceSupported: false,
+        smokeAlwaysFail: true,
       });
       const res = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
-      assert.equal(res.ok, true);
-      assert.equal(res.steps.find((s) => s.id === "legacy_conflict")?.status, "warn");
-      assert.ok(!h.calls.some((c) => c.includes("extension uninstall")), `removed ${badState}`);
-      assert.match(h.err.join("\n"), /Refusing to automatically remove/);
-    }
+      expect(res.ok).toBe(true);
+      expect(res.mem).toBe("/opt/homebrew/bin/mem");
+      expect(res.steps.find((s) => s.id === "service")?.status).toBe("warn");
+      expect(h.err.join("\n")).toMatch(/does not support `mem service`/);
+    });
   });
 
-  it("gracefully handles older mem builds without `mem service` and Homebrew mem fallback", async () => {
-    const h = createHarness({
-      yes: true,
-      hasMemHomebrew: true,
-      hasLedger: true,
-      serviceSupported: false,
-      smokeAlwaysFail: true,
+  describe("prompts and UI", () => {
+    test("fails cleanly before changes when omp is missing", async () => {
+      const h = createHarness({ hasOmp: false, yes: true });
+      const result = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
+      expect(result.ok).toBe(false);
+      expect(result.exitCode).toBe(1);
+      expect(result.steps).toHaveLength(1);
+      expect(result.steps[0].id).toBe("omp");
+      expect(h.err.join("\n")).toMatch(/omp executable not found/);
+      expect(h.out.join("\n")).toMatch(/https:\/\/omp\.sh/);
+      expect(h.shellCalls).toHaveLength(0);
+      expect(h.installCalls).toHaveLength(0);
     });
-    const res = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
-    assert.equal(res.ok, true);
-    assert.equal(res.mem, "/opt/homebrew/bin/mem");
-    assert.equal(res.steps.find((s) => s.id === "service")?.status, "warn");
-    assert.match(h.err.join("\n"), /does not support `mem service`/);
+
+    test("exits with manual steps when user declines uv or mem", async () => {
+      const declineUv = createHarness({
+        isTTY: true,
+        yes: false,
+        confirmAnswers: [false],
+      });
+      const rUv = await runSetup({ dir: FAKE_EXT_DIR }, declineUv.deps);
+      expect(rUv.exitCode).toBe(0);
+      expect(declineUv.shellCalls).toHaveLength(0);
+      expect(declineUv.out.join("\n")).toMatch(/astral\.sh\/uv\/install\.sh/);
+      expect(declineUv.out.join("\n")).toMatch(/uv tool install agent-memory/);
+
+      const declineMem = createHarness({
+        isTTY: true,
+        yes: false,
+        hasUv: true,
+        confirmAnswers: [false],
+      });
+      const rMem = await runSetup({ dir: FAKE_EXT_DIR }, declineMem.deps);
+      expect(rMem.exitCode).toBe(0);
+      expect(declineMem.calls.some((c) => c.includes("tool install"))).toBe(false);
+      expect(declineMem.out.join("\n")).toMatch(/uv tool install agent-memory/);
+
+      const nonTty = createHarness({
+        isTTY: false,
+        yes: false,
+        hasUv: false,
+      });
+      const rNonTty = await runSetup({ dir: FAKE_EXT_DIR }, nonTty.deps);
+      expect(rNonTty.exitCode).toBe(1);
+      expect(nonTty.shellCalls).toHaveLength(0);
+    });
+
+    test("uses gum when interactive and skips it with --yes", async () => {
+      const gumHarness = createHarness({
+        hasGum: true,
+        isTTY: true,
+        yes: false,
+        hasMemLocal: true,
+        hasLedger: false,
+        serviceInstalled: false,
+        serviceRunning: false,
+        legacyState: "unmodified",
+        confirmAnswers: [true],
+      });
+      const rGum = await runSetup({ dir: FAKE_EXT_DIR }, gumHarness.deps);
+      expect(rGum.ok).toBe(true);
+      expect(gumHarness.deps.ui?.useGum).toBe(true);
+      expect(gumHarness.calls.some((c) => c.startsWith("gum:style"))).toBe(true);
+      expect(gumHarness.calls.some((c) => c.startsWith("gum-int:confirm"))).toBe(true);
+      expect(gumHarness.calls.some((c) => c.startsWith("gum-int:spin"))).toBe(true);
+
+      const yesUi = createSetupUI({
+        isTTY: true,
+        yes: true,
+        findExecutable: () => FAKE_GUM,
+        runGumCapture: () => {
+          throw new Error("should not call gum when --yes is set");
+        },
+        runGumInteractive: () => {
+          throw new Error("should not call gum when --yes is set");
+        },
+        promptLine: async () => {
+          throw new Error("should not prompt when --yes is set");
+        },
+        stdout: () => {},
+        stderr: () => {},
+      });
+      expect(yesUi.useGum).toBe(false);
+      expect(await yesUi.confirm("proceed?", false)).toBe(true);
+    });
   });
 
-  it("uses gum progressively when interactive and falls back cleanly otherwise", async () => {
-    const gumHarness = createHarness({
-      hasGum: true,
-      isTTY: true,
-      yes: false,
-      hasMemLocal: true,
-      hasLedger: false,
-      serviceInstalled: false,
-      serviceRunning: false,
-      legacyState: "unmodified",
-      confirmAnswers: [true],
+  describe("legacy sibling safety", () => {
+    test("removes legacy sibling when only config.json differs", async () => {
+      const differs = createHarness({
+        yes: true,
+        hasMemOnPath: true,
+        hasLedger: true,
+        serviceInstalled: true,
+        serviceRunning: true,
+        legacyState: "differs-config",
+      });
+      const rDiff = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, differs.deps);
+      expect(rDiff.ok).toBe(true);
+      expect(differs.calls.some((c) => c.includes("extension uninstall"))).toBe(true);
     });
-    const rGum = await runSetup({ dir: FAKE_EXT_DIR }, gumHarness.deps);
-    assert.equal(rGum.ok, true);
-    assert.equal(gumHarness.deps.ui?.useGum, true);
-    assert.ok(gumHarness.calls.some((c) => c.startsWith("gum:style")));
-    assert.ok(gumHarness.calls.some((c) => c.startsWith("gum-int:confirm")));
-    assert.ok(gumHarness.calls.some((c) => c.startsWith("gum-int:spin")));
 
-    // With --yes, gum is bypassed even when installed on a TTY
-    const yesUi = createSetupUI({
-      isTTY: true,
-      yes: true,
-      findExecutable: () => FAKE_GUM,
-      runGumCapture: () => {
-        throw new Error("should not call gum when --yes is set");
-      },
-      runGumInteractive: () => {
-        throw new Error("should not call gum when --yes is set");
-      },
-      promptLine: async () => {
-        throw new Error("should not prompt when --yes is set");
-      },
-      stdout: () => {},
-      stderr: () => {},
+    test.for([
+      { legacyState: "modified" as const },
+      { legacyState: "foreign" as const },
+      { legacyState: "symlink" as const },
+    ])("refuses automatic removal for $legacyState legacy sibling", async ({ legacyState }) => {
+      const h = createHarness({
+        yes: true,
+        hasMemOnPath: true,
+        hasLedger: true,
+        serviceInstalled: true,
+        serviceRunning: true,
+        legacyState,
+      });
+      const res = await runSetup({ yes: true, dir: FAKE_EXT_DIR }, h.deps);
+      expect(res.ok).toBe(true);
+      expect(res.steps.find((s) => s.id === "legacy_conflict")?.status).toBe("warn");
+      expect(h.calls.some((c) => c.includes("extension uninstall"))).toBe(false);
+      expect(h.err.join("\n")).toMatch(/Refusing to automatically remove/);
     });
-    assert.equal(yesUi.useGum, false);
-    assert.equal(await yesUi.confirm("proceed?", false), true);
   });
 
-  it("supports preset and order-independent flag overrides through runCliAsync and validates flags", async () => {
-    const h = createHarness({
-      yes: true,
-      hasMemOnPath: true,
-      hasLedger: true,
-      serviceInstalled: true,
-      serviceRunning: true,
-    });
-    const out: string[] = [];
-    const err: string[] = [];
-    const io = {
-      stdout: (line: string) => out.push(line),
-      stderr: (line: string) => err.push(line),
-    };
+  describe("CLI flag parsing", () => {
+    test("supports order-independent preset and flag overrides", async () => {
+      const h = createHarness({
+        yes: true,
+        hasMemOnPath: true,
+        hasLedger: true,
+        serviceInstalled: true,
+        serviceRunning: true,
+      });
+      const out: string[] = [];
+      const err: string[] = [];
+      const io = {
+        stdout: (line: string) => out.push(line),
+        stderr: (line: string) => err.push(line),
+      };
 
-    const code = await runCliAsync(
-      [
-        "setup",
-        "-y",
-        "--no-auto-capture",
-        "--preset",
-        "capture-only",
-        "--per-turn-recall",
-        "--dir",
-        FAKE_EXT_DIR,
-      ],
-      io,
-      { setupDeps: h.deps },
+      const code = await runCliAsync(
+        [
+          "setup",
+          "-y",
+          "--no-auto-capture",
+          "--preset",
+          "capture-only",
+          "--per-turn-recall",
+          "--dir",
+          FAKE_EXT_DIR,
+        ],
+        io,
+        { setupDeps: h.deps },
+      );
+      expect(code, err.join("\n")).toBe(0);
+      expect(h.installCalls[0].preset).toBe("capture-only");
+      expect(h.installCalls[0].perTurnRecall).toBe(true);
+      expect(h.installCalls[0].autoCapture).toBe(false);
+    });
+
+    test.for([{ argv: ["setup", "--json"] }, { argv: ["setup", "--preset", "nope"] }])(
+      "rejects invalid async setup flags: $argv",
+      async ({ argv }) => {
+        const h = createHarness({ yes: true });
+        const io = { stdout: () => {}, stderr: () => {} };
+        expect(await runCliAsync([...argv], io, { setupDeps: h.deps })).toBe(1);
+      },
     );
-    assert.equal(code, 0, err.join("\n"));
-    assert.equal(h.installCalls[0].preset, "capture-only");
-    assert.equal(h.installCalls[0].perTurnRecall, true);
-    assert.equal(h.installCalls[0].autoCapture, false);
 
-    // Invalid flag combinations
-    assert.equal(await runCliAsync(["setup", "--json"], io, { setupDeps: h.deps }), 1);
-    assert.equal(await runCliAsync(["setup", "--preset", "nope"], io, { setupDeps: h.deps }), 1);
-    assert.equal(runCli(["setup"], io), 1);
-    assert.equal(runCli(["install", "--yes", "--dir", FAKE_EXT_DIR], io), 1);
-    assert.equal(runCli(["status", "--dry-run", "--dir", FAKE_EXT_DIR], io), 1);
-    assert.equal(runCli(["doctor", "--yes"], io), 1);
+    test.for([
+      { argv: ["setup"] },
+      { argv: ["install", "--yes", "--dir", FAKE_EXT_DIR] },
+      { argv: ["status", "--dry-run", "--dir", FAKE_EXT_DIR] },
+      { argv: ["doctor", "--yes"] },
+    ])("rejects invalid sync CLI flags: $argv", ({ argv }) => {
+      const io = { stdout: () => {}, stderr: () => {} };
+      expect(runCli([...argv], io)).toBe(1);
+    });
   });
 });
