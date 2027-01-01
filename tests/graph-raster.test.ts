@@ -62,65 +62,68 @@ describe("graph-raster", () => {
   });
 
   describe("projection and compositing", () => {
-    test.for([
-      { width: 32, height: 12 },
-      { width: 80, height: 24 },
-      { width: 132, height: 38 },
-    ])("clamps row width and ANSI resets at $width by $height", ({ width, height }) => {
-      const fb = new GraphFramebuffer({
-        width,
-        height,
-        camera: makeCamera(),
-        theme: { depth: "truecolor", dark: true },
-      });
+    test("clamps row width and ANSI resets across viewport sizes", () => {
+      for (const { width, height } of [
+        { width: 32, height: 12 },
+        { width: 80, height: 24 },
+        { width: 132, height: 38 },
+      ]) {
+        const label = `${width}x${height}`;
+        const fb = new GraphFramebuffer({
+          width,
+          height,
+          camera: makeCamera(),
+          theme: { depth: "truecolor", dark: true },
+        });
 
-      fb.drawStarfield(1.2, 24);
-      fb.drawRing([0, 0, 0], 2.2, { tiltX: 0.15, dashed: true }, [90, 130, 160]);
-      fb.drawOrb([0, 0, 0], 0.55, [84, 244, 142], 1.0);
-      fb.drawOrb([1.8, 0.2, 0.6], 0.3, [120, 210, 250], 0.6);
-      fb.drawArc([0, 0, 0], [1.8, 0.2, 0.6], 0.65, [110, 250, 172], {
-        highlight: true,
-        label: "queries",
-      });
-      fb.drawCard(
-        {
-          title: "corvus",
-          subtitle: "SERVICE · 3 rels",
-          badge: "ENTITY",
-          lines: ["• (corvus) --[queries]--> (mem-bridge)", "  imp=0.85 conf=0.90"],
-          footer: "Esc close",
-          accentRgb: [84, 244, 142],
-        },
-        {
-          center: [0, 0, 1.5],
-          width: 2.8,
-          height: 1.8,
-          yaw: 0.08,
-          pitch: -0.04,
-          roll: 0.02,
-        },
-        {
-          baseRgb: [20, 28, 44],
-          borderRgb: [96, 146, 186],
-          textRgb: [234, 242, 252],
-        },
-      );
-      fb.drawScreenLabel(width * 0.5, 1, 1.0, "LOW_PRIORITY_LABEL", [180, 180, 180], 5, false);
-      fb.drawScreenLabel(width * 0.5, 1, 1.0, "HIGH_PRIORITY", [255, 255, 255], 95, true);
+        fb.drawStarfield(1.2, 24);
+        fb.drawRing([0, 0, 0], 2.2, { tiltX: 0.15, dashed: true }, [90, 130, 160]);
+        fb.drawOrb([0, 0, 0], 0.55, [84, 244, 142], 1.0);
+        fb.drawOrb([1.8, 0.2, 0.6], 0.3, [120, 210, 250], 0.6);
+        fb.drawArc([0, 0, 0], [1.8, 0.2, 0.6], 0.65, [110, 250, 172], {
+          highlight: true,
+          label: "queries",
+        });
+        fb.drawCard(
+          {
+            title: "corvus",
+            subtitle: "SERVICE · 3 rels",
+            badge: "ENTITY",
+            lines: ["• (corvus) --[queries]--> (mem-bridge)", "  imp=0.85 conf=0.90"],
+            footer: "Esc close",
+            accentRgb: [84, 244, 142],
+          },
+          {
+            center: [0, 0, 1.5],
+            width: 2.8,
+            height: 1.8,
+            yaw: 0.08,
+            pitch: -0.04,
+            roll: 0.02,
+          },
+          {
+            baseRgb: [20, 28, 44],
+            borderRgb: [96, 146, 186],
+            textRgb: [234, 242, 252],
+          },
+        );
+        fb.drawScreenLabel(width * 0.5, 1, 1.0, "LOW_PRIORITY_LABEL", [180, 180, 180], 5, false);
+        fb.drawScreenLabel(width * 0.5, 1, 1.0, "HIGH_PRIORITY", [255, 255, 255], 95, true);
 
-      const lines = fb.toLines();
-      expect(lines).toHaveLength(height);
-      for (const line of lines) {
-        expect(visibleWidth(line)).toBe(width);
-        if (line.includes("\x1b[")) {
-          expect(line.endsWith("\x1b[0m")).toBe(true);
+        const lines = fb.toLines();
+        expect(lines, label).toHaveLength(height);
+        for (const line of lines) {
+          expect(visibleWidth(line), label).toBe(width);
+          if (line.includes("\x1b[")) {
+            expect(line.endsWith("\x1b[0m"), label).toBe(true);
+          }
         }
-      }
 
-      const plainAll = lines.map(stripAnsi).join("\n");
-      expect(plainAll).toContain("HIGH_PRIORITY");
-      expect(plainAll).not.toContain("LOW_PRIORITY_LABEL");
-      expect(plainAll).toContain("corvus");
+        const plainAll = lines.map(stripAnsi).join("\n");
+        expect(plainAll, label).toContain("HIGH_PRIORITY");
+        expect(plainAll, label).not.toContain("LOW_PRIORITY_LABEL");
+        expect(plainAll, label).toContain("corvus");
+      }
     });
 
     test("keeps nearer orb visible when a farther orb is drawn later", () => {
@@ -215,14 +218,14 @@ describe("graph-raster", () => {
       expect(rawFrames[0]).not.toBe(rawFrames[2]);
     });
 
-    test.for([
-      { dark: true, width: 68, height: 20 },
-      { dark: true, width: 116, height: 32 },
-      { dark: false, width: 68, height: 20 },
-      { dark: false, width: 116, height: 32 },
-    ])(
-      "renders cosmic backdrop with jittered stars (dark=$dark, $width x $height)",
-      ({ dark, width, height }) => {
+    test("renders cosmic backdrop with jittered stars across themes and sizes", () => {
+      for (const { dark, width, height } of [
+        { dark: true, width: 68, height: 20 },
+        { dark: true, width: 116, height: 32 },
+        { dark: false, width: 68, height: 20 },
+        { dark: false, width: 116, height: 32 },
+      ]) {
+        const label = `dark=${dark} ${width}x${height}`;
         const fb = new GraphFramebuffer({
           width,
           height,
@@ -234,18 +237,18 @@ describe("graph-raster", () => {
         fb.drawStipplePoint([-1.8, -0.1, -1.4], [248, 194, 84], true);
 
         const lines = fb.toLines();
-        expect(lines).toHaveLength(height);
+        expect(lines, label).toHaveLength(height);
         for (const line of lines) {
-          expect(visibleWidth(line)).toBe(width);
+          expect(visibleWidth(line), label).toBe(width);
           if (line.includes("\x1b[")) {
-            expect(line.endsWith("\x1b[0m")).toBe(true);
+            expect(line.endsWith("\x1b[0m"), label).toBe(true);
           }
         }
         const plainRows = lines.map(stripAnsi);
         const plain = plainRows.join("\n");
-        expect(plain).toContain("+");
-        expect(plain).toMatch(/[·.,:+*]/);
-        expect(plain).toMatch(/[·◦]/);
+        expect(plain, label).toContain("+");
+        expect(plain, label).toMatch(/[·.,:+*]/);
+        expect(plain, label).toMatch(/[·◦]/);
 
         const modX = new Set<number>();
         const modY = new Set<number>();
@@ -257,20 +260,22 @@ describe("graph-raster", () => {
             }
           }
         });
-        expect(modX.size).toBeGreaterThanOrEqual(3);
-        expect(modY.size).toBeGreaterThanOrEqual(3);
-      },
-    );
+        expect(modX.size, label).toBeGreaterThanOrEqual(3);
+        expect(modY.size, label).toBeGreaterThanOrEqual(3);
+      }
+    });
   });
 
   describe("color depth and SGR output", () => {
-    test.for([
-      { label: "default", theme: undefined, expected: "truecolor" },
-      { label: "256", theme: { depth: "256" }, expected: "256" },
-      { label: "16", theme: { depth: "16" }, expected: "16" },
-      { label: "plain", theme: { depth: "plain" }, expected: "plain" },
-    ])("resolves $label theme to $expected color depth", ({ theme, expected }) => {
-      expect(resolveColorDepth(theme)).toBe(expected);
+    test("resolves theme color depths accurately", () => {
+      for (const { label, theme, expected } of [
+        { label: "default", theme: undefined, expected: "truecolor" as const },
+        { label: "256", theme: { depth: "256" }, expected: "256" as const },
+        { label: "16", theme: { depth: "16" }, expected: "16" as const },
+        { label: "plain", theme: { depth: "plain" }, expected: "plain" as const },
+      ]) {
+        expect(resolveColorDepth(theme), label).toBe(expected);
+      }
     });
 
     test("renders truecolor, 256-color, 16-color, and plain ASCII fallback", () => {

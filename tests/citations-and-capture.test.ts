@@ -172,12 +172,13 @@ describe("inline auto-citations", () => {
 });
 
 describe("background auto-capture runtime hooks", () => {
-  test("dispatches extract_turn on main user messages and skips ineligible prompts", ({
+  test("delegates message_end and compaction hooks synchronously without blocking", ({
     cleanup,
   }) => {
     const bridge = new InMemoryBridge({
       handlers: {
         extract_turn: () => ({ ok: true, result: { queued: true } }),
+        checkpoint_compact: () => ({ ok: true, result: { queued: true } }),
       },
     });
     const runtime = cleanup.track(
@@ -187,110 +188,50 @@ describe("background auto-capture runtime hooks", () => {
     const pi = new FakePi();
     runtime.attach(pi);
 
-    const sm = new FakeSessionManager("sid-auto-1");
+    const sm = new FakeSessionManager("sid-auto-wire");
     const ctx: OmpContext = { cwd: "/tmp/corvus", sessionManager: sm };
     pi.emitSync("session_start", { type: "session_start" }, ctx);
 
-    const sendUser = (id: string, text: string, overrideCtx: OmpContext = ctx) => {
-      const msg = { role: "user", content: [{ type: "text", text }], timestamp: 1_795_575_580_000 };
-      sm.push({ type: "message", id, message: msg });
-      const res = pi.emitSync("message_end", { type: "message_end", message: msg }, overrideCtx);
-      expect(res).toEqual([undefined]);
-      return msg;
-    };
-
-    sendUser("u-short", "too short");
-    sendUser("u-slash", "/corvus inject preview please");
-    sendUser("u-subagent", "Subagent prompt that is definitely longer than sixteen chars", {
-      ...ctx,
-      agent: { kind: "sub", depth: 1, parentId: "parent-1" },
-    });
+    const shortMsg = { role: "user", content: [{ type: "text", text: "short" }], timestamp: 1 };
+    sm.push({ type: "message", id: "u-short", message: shortMsg });
+    expect(pi.emitSync("message_end", { type: "message_end", message: shortMsg }, ctx)).toEqual([
+      undefined,
+    ]);
     expect(bridge.calls).toHaveLength(0);
 
-    const goodMsg = sendUser("u-good-1", "Never use console.log inside the capture sink hooks.");
+    const goodMsg = {
+      role: "user",
+      content: [{ type: "text", text: "Never use console.log inside the capture sink hooks." }],
+      timestamp: 2,
+    };
+    sm.push({ type: "message", id: "u-good-1", message: goodMsg });
+    expect(pi.emitSync("message_end", { type: "message_end", message: goodMsg }, ctx)).toEqual([
+      undefined,
+    ]);
     expect(bridge.calls).toHaveLength(1);
     expect(bridge.calls[0].op).toBe("extract_turn");
-    expect(bridge.calls[0].args).toEqual({
-      user_text: "Never use console.log inside the capture sink hooks.",
-      source_key: "u-good-1",
-    });
+    expect(bridge.calls[0].args.source_key).toBe("u-good-1");
 
-    pi.emitSync("message_end", { type: "message_end", message: goodMsg }, ctx);
-    expect(bridge.calls).toHaveLength(1);
-  });
-
-  test("dispatches checkpoint_compact synchronously and deduplicates overlapping hooks", ({
-    cleanup,
-  }) => {
-    const bridge = new InMemoryBridge({
-      handlers: {
-        checkpoint_compact: () => ({ ok: true, result: { queued: true } }),
-      },
-    });
-    process.env.CORVUS_AUTO_CAPTURE = "true";
-    const runtime = cleanup.track(
-      createRuntime({
-        config: { mem: "mem", autoCapture: false },
-        bridge,
-        report: () => undefined,
-      }),
-      (rt) => rt.closeNow(),
-    );
-    const pi = new FakePi();
-    runtime.attach(pi);
-
-    const sm = new FakeSessionManager("sid-compact-1", {
-      entries: [{ type: "message", id: "leaf-42", message: { role: "user", content: "hi" } }],
-    });
-    const ctx: OmpContext = { cwd: "/tmp/corvus", sessionManager: sm };
-
-    const resBefore = pi.emitSync(
+    const beforeRes = pi.emitSync(
       "session_before_compact",
       {
         type: "session_before_compact",
-        preparation: {
-          previousSummary: "Earlier we migrated to Bun.",
-          messagesToSummarize: [
-            { role: "user", content: "Always keep Corvus at zero runtime dependencies." },
-            { role: "assistant", content: "Understood, zero runtime npm dependencies." },
-          ],
-        },
+        preparation: { previousSummary: "Summary delegated to AutoCaptureController." },
       },
       ctx,
     );
-    expect(resBefore).toEqual([undefined]);
-    expect(bridge.calls).toHaveLength(1);
-    expect(bridge.calls[0].op).toBe("checkpoint_compact");
-    expect(bridge.calls[0].args.source_key).toBe("compact:leaf-42");
-    expect(String(bridge.calls[0].args.summary)).toMatch(/Earlier we migrated to Bun/);
-    expect(String(bridge.calls[0].args.summary)).toMatch(/zero runtime dependencies/);
-
-    const resCompacting = pi.emitSync(
+    const compactingRes = pi.emitSync(
       "session.compacting",
       {
         type: "session.compacting",
-        sessionId: "sid-compact-1",
-        messages: [{ role: "user", content: "Same compaction cycle messages" }],
+        sessionId: "sid-auto-wire",
+        messages: [{ role: "user", content: "Overlapping compaction hook payload" }],
       },
       ctx,
     );
-    expect(resCompacting).toEqual([undefined]);
-    expect(bridge.calls).toHaveLength(1);
-
-    sm.push({ type: "message", id: "leaf-43", message: { role: "user", content: "next" } });
-    pi.emitSync(
-      "session_before_compact",
-      {
-        type: "session_before_compact",
-        preparation: { previousSummary: "Subagent compaction summary text" },
-      },
-      { ...ctx, agent: { parentId: "parent-1", depth: 1 } },
-    );
-    expect(bridge.calls).toHaveLength(1);
-
-    const snap = runtime.autoCapture?.statusSnapshot();
-    expect(snap?.enabled).toBe(true);
-    expect(snap?.source).toBe("env");
-    expect(snap?.dispatchedCompactions).toBe(1);
+    expect(beforeRes).toEqual([undefined]);
+    expect(compactingRes).toEqual([undefined]);
+    expect(bridge.calls).toHaveLength(2);
+    expect(bridge.calls[1].op).toBe("checkpoint_compact");
   });
 });

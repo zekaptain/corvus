@@ -682,27 +682,35 @@ for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
       expect(res.stderr).toMatch(/not an executable/);
     });
 
-    test.for([
-      { label: "port=0", extra: ["--port=0"] },
-      { label: "port=70000", extra: ["--port=70000"] },
-      { label: "session-start-max-chars=0", extra: ["--session-start-max-chars=0"] },
-      { label: "session-start-max-items=-2", extra: ["--session-start-max-items", "-2"] },
-      { label: "session-start-timeout-ms=abc", extra: ["--session-start-timeout-ms=abc"] },
-      { label: "per-turn-recall-max-chars=0", extra: ["--per-turn-recall-max-chars=0"] },
-      { label: "per-turn-recall-max-items=-1", extra: ["--per-turn-recall-max-items=-1"] },
-      { label: "per-turn-recall-timeout-ms=abc", extra: ["--per-turn-recall-timeout-ms=abc"] },
-    ])("rejects invalid install flag $label", ({ extra }, { tmpDir }) => {
+    test("rejects invalid install flags", ({ tmpDir }) => {
       const { extDir } = makeLayout(tmpDir);
-      const res = createTestCli()(["install", `--dir=${extDir}`, ...extra]);
-      expect(res.code).toBe(1);
+      const cli = createTestCli();
+      for (const { label, extra } of [
+        { label: "port=0", extra: ["--port=0"] },
+        { label: "port=70000", extra: ["--port=70000"] },
+        { label: "session-start-max-chars=0", extra: ["--session-start-max-chars=0"] },
+        { label: "session-start-max-items=-2", extra: ["--session-start-max-items", "-2"] },
+        { label: "session-start-timeout-ms=abc", extra: ["--session-start-timeout-ms=abc"] },
+        { label: "per-turn-recall-max-chars=0", extra: ["--per-turn-recall-max-chars=0"] },
+        { label: "per-turn-recall-max-items=-1", extra: ["--per-turn-recall-max-items=-1"] },
+        { label: "per-turn-recall-timeout-ms=abc", extra: ["--per-turn-recall-timeout-ms=abc"] },
+      ]) {
+        expect(cli(["install", `--dir=${extDir}`, ...extra]).code, label).toBe(1);
+      }
     });
 
-    test.for([
-      { label: "missing --dir value", argv: ["install", "--dir"] },
-      { label: "uninstall with --json", argv: ["uninstall", "--json"] },
-      { label: "uninstall with injection flag", argv: ["uninstall", "--session-start-injection"] },
-    ])("rejects malformed CLI invocation: $label", ({ argv }) => {
-      expect(createTestCli()([...argv]).code).toBe(1);
+    test("rejects malformed CLI invocations", () => {
+      const cli = createTestCli();
+      for (const { label, argv } of [
+        { label: "missing --dir value", argv: ["install", "--dir"] },
+        { label: "uninstall with --json", argv: ["uninstall", "--json"] },
+        {
+          label: "uninstall with injection flag",
+          argv: ["uninstall", "--session-start-injection"],
+        },
+      ]) {
+        expect(cli([...argv]).code, label).toBe(1);
+      }
     });
   });
 
@@ -1036,34 +1044,41 @@ for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
 });
 
 describe("extension config", () => {
-  test.for([
-    { input: 250, expected: 250 },
-    { input: " 1500 ", expected: 1500 },
-    { input: 0, expected: undefined },
-    { input: -5, expected: undefined },
-    { input: "abc", expected: undefined },
-  ])("parsePositiveTimeout($input) -> $expected", ({ input, expected }) => {
-    expect(parsePositiveTimeout(input)).toBe(expected);
-  });
+  test("parses timeout, positive int, and env override helpers", () => {
+    for (const { input, expected } of [
+      { input: 250, expected: 250 },
+      { input: " 1500 ", expected: 1500 },
+      { input: 0, expected: undefined },
+      { input: -5, expected: undefined },
+      { input: "abc", expected: undefined },
+    ]) {
+      expect(parsePositiveTimeout(input), `parsePositiveTimeout(${String(input)})`).toBe(expected);
+    }
 
-  test.for([
-    { input: 42, expected: 42 },
-    { input: 1.5, expected: 10 },
-    { input: 0, expected: 10 },
-    { input: "42", expected: 10 },
-  ])("positiveIntOrDefault($input, 10) -> $expected", ({ input, expected }) => {
-    expect(positiveIntOrDefault(input, 10)).toBe(expected);
-  });
+    for (const { input, expected } of [
+      { input: 42, expected: 42 },
+      { input: 1.5, expected: 10 },
+      { input: 0, expected: 10 },
+      { input: "42", expected: 10 },
+    ]) {
+      expect(positiveIntOrDefault(input, 10), `positiveIntOrDefault(${String(input)})`).toBe(
+        expected,
+      );
+    }
 
-  test.for([
-    { input: "1", expected: true },
-    { input: "TRUE", expected: true },
-    { input: "0", expected: false },
-    { input: "False", expected: false },
-    { input: "", expected: undefined },
-    { input: "maybe", expected: undefined },
-  ])("parseSessionStartEnvOverride($input) -> $expected", ({ input, expected }) => {
-    expect(parseSessionStartEnvOverride(input)).toBe(expected);
+    for (const { input, expected } of [
+      { input: "1", expected: true },
+      { input: "TRUE", expected: true },
+      { input: "0", expected: false },
+      { input: "False", expected: false },
+      { input: "", expected: undefined },
+      { input: "maybe", expected: undefined },
+    ]) {
+      expect(
+        parseSessionStartEnvOverride(input),
+        `parseSessionStartEnvOverride(${String(input)})`,
+      ).toBe(expected);
+    }
   });
 
   test("fills defaults in toSessionStartConfig", () => {
@@ -1116,12 +1131,18 @@ describe("extension config", () => {
     expect(loadExtensionConfig(tmpDir).error ?? "").toMatch(/could not read/);
   });
 
-  test.for([
-    { label: "null", input: null as unknown, pattern: /JSON object/ },
-    { label: "array", input: [] as unknown, pattern: /JSON object/ },
-    { label: "blank mem", input: { mem: "   " } as unknown, pattern: /missing a valid "mem" path/ },
-  ])("parseExtensionConfigObject rejects $label", ({ input, pattern }) => {
-    expect(parseExtensionConfigObject(input, "cfg.json").error ?? "").toMatch(pattern);
+  test("rejects invalid parseExtensionConfigObject inputs", () => {
+    for (const { label, input, pattern } of [
+      { label: "null", input: null as unknown, pattern: /JSON object/ },
+      { label: "array", input: [] as unknown, pattern: /JSON object/ },
+      {
+        label: "blank mem",
+        input: { mem: "   " } as unknown,
+        pattern: /missing a valid "mem" path/,
+      },
+    ]) {
+      expect(parseExtensionConfigObject(input, "cfg.json").error ?? "", label).toMatch(pattern);
+    }
   });
 
   test("coerces invalid optional fields and parses valid config", () => {
@@ -1219,12 +1240,14 @@ describe("extension config", () => {
     });
   });
 
-  test.for([
-    { label: "null", input: null as unknown },
-    { label: "array", input: [] as unknown },
-    { label: "string", input: "str" as unknown },
-    { label: "number", input: 42 as unknown },
-  ])("parseInstalledConfig returns null for $label", ({ input }) => {
-    expect(parseInstalledConfig(input)).toBeNull();
+  test("returns null from parseInstalledConfig for non-objects", () => {
+    for (const { label, input } of [
+      { label: "null", input: null as unknown },
+      { label: "array", input: [] as unknown },
+      { label: "string", input: "str" as unknown },
+      { label: "number", input: 42 as unknown },
+    ]) {
+      expect(parseInstalledConfig(input), label).toBeNull();
+    }
   });
 });

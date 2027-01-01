@@ -554,49 +554,59 @@ describe("graph-layout", () => {
   });
 
   describe("query filtering", () => {
-    test.for([
-      {
-        dimension: "scope",
-        query: "stack:typescript",
-        expectedScope: "stack:typescript",
-        minMatches: 1,
-      },
-      { dimension: "entity alias", query: "corvus-ext", expectedScope: "corvus", minMatches: 1 },
-      { dimension: "predicate", query: "queries", expectedScope: "corvus", minMatches: 1 },
-      {
-        dimension: "memory content",
-        query: "Zero runtime npm dependencies",
-        expectedScope: "corvus",
-        minMatches: 1,
-      },
-      {
-        dimension: "non-matching query",
-        query: "zzz-no-match",
-        expectedScope: null,
-        minMatches: 0,
-      },
-    ])("matches by $dimension ($query)", ({ query, expectedScope, minMatches }) => {
+    test("matches by scope, alias, predicate, content, and misses cleanly", () => {
       const atlas = sampleAtlas();
-      const galaxy = buildGalaxyScene(
-        atlas,
-        { relationsOnly: false, filterQuery: query },
-        buildPalette({ dark: true }),
-      );
+      for (const { dimension, query, expectedScope, minMatches } of [
+        {
+          dimension: "scope",
+          query: "stack:typescript",
+          expectedScope: "stack:typescript",
+          minMatches: 1,
+        },
+        {
+          dimension: "entity alias",
+          query: "corvus-ext",
+          expectedScope: "corvus",
+          minMatches: 1,
+        },
+        { dimension: "predicate", query: "queries", expectedScope: "corvus", minMatches: 1 },
+        {
+          dimension: "memory content",
+          query: "Zero runtime npm dependencies",
+          expectedScope: "corvus",
+          minMatches: 1,
+        },
+        {
+          dimension: "non-matching query",
+          query: "zzz-no-match",
+          expectedScope: null,
+          minMatches: 0,
+        },
+      ]) {
+        const galaxy = buildGalaxyScene(
+          atlas,
+          { relationsOnly: false, filterQuery: query },
+          buildPalette({ dark: true }),
+        );
 
-      if (expectedScope === null) {
-        expect(galaxy.totalMatches).toBe(0);
-        expect(galaxy.clusters.every((n) => n.matchCount === 0)).toBe(true);
-        return;
-      }
+        if (expectedScope === null) {
+          expect(galaxy.totalMatches, dimension).toBe(0);
+          expect(
+            galaxy.clusters.every((n) => n.matchCount === 0),
+            dimension,
+          ).toBe(true);
+          continue;
+        }
 
-      expect(galaxy.totalMatches).toBeGreaterThanOrEqual(minMatches);
-      const matched = mustDefine(
-        galaxy.clusters.find((n) => n.cluster.scope === expectedScope),
-        `cluster ${expectedScope}`,
-      );
-      expect(matched.matchCount).toBeGreaterThanOrEqual(minMatches);
-      for (const other of galaxy.clusters.filter((n) => n.cluster.scope !== expectedScope)) {
-        expect(other.matchCount).toBe(0);
+        expect(galaxy.totalMatches, dimension).toBeGreaterThanOrEqual(minMatches);
+        const matched = mustDefine(
+          galaxy.clusters.find((n) => n.cluster.scope === expectedScope),
+          `cluster ${expectedScope} (${dimension})`,
+        );
+        expect(matched.matchCount, dimension).toBeGreaterThanOrEqual(minMatches);
+        for (const other of galaxy.clusters.filter((n) => n.cluster.scope !== expectedScope)) {
+          expect(other.matchCount, dimension).toBe(0);
+        }
       }
     });
   });

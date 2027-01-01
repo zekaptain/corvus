@@ -76,20 +76,22 @@ describe("Native omp memory tools", () => {
       expect([...pi.tools.keys()]).toEqual([...EXPECTED_TOOL_ORDER]);
     });
 
-    test.for([
-      { name: "memory_search", required: undefined },
-      { name: "memory_inspect", required: undefined },
-      { name: "memory_write", required: undefined },
-      { name: "memory_review", required: ["action", "memory_id", "reason"] },
-    ])("declares strict schema for $name", ({ name, required }) => {
+    test("declares strict schemas for all 4 memory tools", () => {
       const pi = new FakePi();
       corvusExtension(pi);
-      const tool = mustTool(pi, name);
-      expect(tool.parameters.type).toBe("object");
-      expect(tool.parameters.additionalProperties).toBe(false);
-      expect(tool.promptSnippet).toBeUndefined();
-      expect(tool.promptGuidelines).toBeUndefined();
-      expect(tool.parameters.required).toEqual(required);
+      for (const { name, required } of [
+        { name: "memory_search", required: undefined },
+        { name: "memory_inspect", required: undefined },
+        { name: "memory_write", required: undefined },
+        { name: "memory_review", required: ["action", "memory_id", "reason"] },
+      ]) {
+        const tool = mustTool(pi, name);
+        expect(tool.parameters.type, name).toBe("object");
+        expect(tool.parameters.additionalProperties, name).toBe(false);
+        expect(tool.promptSnippet, name).toBeUndefined();
+        expect(tool.promptGuidelines, name).toBeUndefined();
+        expect(tool.parameters.required, name).toEqual(required);
+      }
     });
 
     test("defines expected bounds and disallows approve action", () => {
@@ -647,17 +649,21 @@ describe("Native omp memory tools", () => {
       expect(bridge.calls[0].options.signal).toBe(ac.signal);
     });
 
-    test.for([
-      { name: "memory_search", params: { query: "q" } },
-      { name: "memory_inspect", params: { status: true } },
-      { name: "memory_write", params: { content: "c" } },
-      { name: "memory_review", params: { action: "retire", memory_id: "m1", reason: "r" } },
-    ])("refuses missing sessionId on $name without calling bridge", async (row, { cleanup }) => {
+    test("refuses missing sessionId across all 4 tools without calling bridge", async ({
+      cleanup,
+    }) => {
       const bridge = new InMemoryBridge({});
       const { pi } = setupTools(cleanup, { config: { mem: "mem" }, bridge });
-      const res = await execTool(pi, row.name, row.params, { cwd: "/tmp/corvus" });
-      expect(res.isError).toBe(true);
-      expect(res.details?.error).toBe("missing_session");
+      for (const { name, params } of [
+        { name: "memory_search", params: { query: "q" } },
+        { name: "memory_inspect", params: { status: true } },
+        { name: "memory_write", params: { content: "c" } },
+        { name: "memory_review", params: { action: "retire", memory_id: "m1", reason: "r" } },
+      ]) {
+        const res = await execTool(pi, name, params, { cwd: "/tmp/corvus" });
+        expect(res.isError, name).toBe(true);
+        expect(res.details?.error, name).toBe("missing_session");
+      }
       expect(bridge.calls).toHaveLength(0);
     });
 

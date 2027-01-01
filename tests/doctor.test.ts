@@ -349,32 +349,34 @@ describe("corvus doctor", () => {
       );
     });
 
-    test.for([
-      {
-        label: "pending-only spool",
-        stdout: [
-          "agent    | state   | files | lines | oldest",
-          "---------+---------+-------+-------+-----------------",
-          "oh-my-pi | pending | 1     | 2     | 2027-01-01 01:00",
-          "(1 row)",
-        ].join("\n"),
-        expected: "mem ingest --spool",
-      },
-      {
-        label: "rejected-only spool",
-        stdout: [
-          "agent    | state    | files | lines | oldest",
-          "---------+----------+-------+-------+-----------------",
-          "oh-my-pi | rejected | 1     | 4     | 2027-01-01 01:00",
-          "(1 row)",
-        ].join("\n"),
-        expected: "mem spool retry",
-      },
-    ])("suggests exact remediation for $label", ({ stdout, expected }) => {
-      const fake = createFakeDeps({}, { commandHandler: makeSpoolHandler(stdout) });
-      const report = runDoctor({}, fake.deps);
-      expect(checkById(report, "spool").status).toBe("warn");
-      expect(checkById(report, "spool").remediation).toBe(expected);
+    test("suggests exact remediation for pending-only and rejected-only spools", () => {
+      for (const { label, stdout, expected } of [
+        {
+          label: "pending-only spool",
+          stdout: [
+            "agent    | state   | files | lines | oldest",
+            "---------+---------+-------+-------+-----------------",
+            "oh-my-pi | pending | 1     | 2     | 2027-01-01 01:00",
+            "(1 row)",
+          ].join("\n"),
+          expected: "mem ingest --spool",
+        },
+        {
+          label: "rejected-only spool",
+          stdout: [
+            "agent    | state    | files | lines | oldest",
+            "---------+----------+-------+-------+-----------------",
+            "oh-my-pi | rejected | 1     | 4     | 2027-01-01 01:00",
+            "(1 row)",
+          ].join("\n"),
+          expected: "mem spool retry",
+        },
+      ]) {
+        const fake = createFakeDeps({}, { commandHandler: makeSpoolHandler(stdout) });
+        const report = runDoctor({}, fake.deps);
+        expect(checkById(report, "spool").status, label).toBe("warn");
+        expect(checkById(report, "spool").remediation, label).toBe(expected);
+      }
     });
   });
 

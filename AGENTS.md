@@ -39,7 +39,7 @@
 - Use `bun:test` (`describe`, `test`, `test.for`, `expect`, `expect.poll`, `expect.soft`). Do not import `node:assert` or call `it(`.
 - Import `test` from `tests/helpers/fixtures.ts` whenever a test needs `tmpDir` or `cleanup` disposal; register every `BridgeClient`, `CaptureRuntime`, `RecordSink`, spawned PID, and timer in `cleanup`. Note that in `test.for(rows)(title, (row, { tmpDir, cleanup }) => ...)`, fixtures arrive in the second callback parameter.
 - Reuse `FakePi` / `FakeSessionManager` (`tests/helpers/fake-omp.ts`) and `InMemoryBridge` (`tests/helpers/in-memory-bridge.ts`) instead of reimplementing test doubles.
-- Group related cases in nested `describe` blocks, keep `test` names concise (<= 65 chars), use `test.for` for tabular inputs, and prefer `expect.poll()` over fixed `setTimeout` sleeps.
+- Group related cases in nested `describe` blocks, keep `test` names concise (<= 65 chars), use `test.for` for security/refusal matrices, fold pure-helper/formatting/non-security input tables into a single `test()` with labeled assertions (`expect(val, label)`), and prefer `expect.poll()` over fixed `setTimeout` sleeps.
 - `bunfig.toml` preloads `tests/helpers/preload.ts` to scrub and restore `CORVUS_*` and `AGENT_MEMORY_*` env vars around every test.
 
 ## Commands

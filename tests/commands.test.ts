@@ -441,52 +441,154 @@ describe("/corvus slash command", () => {
       expect(emptyRes.content).toMatch(/No active memories matched/);
       expect(uiNotices[0].level).toBe("info");
       expect(uiNotices[0].msg).toBe("corvus inject preview: 0 memories (0 not shown)");
+
+      {
+        const diagNotices: Array<{ msg: string; level?: string }> = [];
+        const mem1 = "019d4e5a-1b2c-7def-89ab-0001aaaa1111";
+        const mem2 = "019d4e5a-1b2c-7def-89ab-0002bbbb2222";
+        const bridge = new InMemoryBridge({
+          handlers: {
+            session_context: ({ args }) => ({
+              ok: true,
+              result: {
+                degraded: false,
+                retrieval_id: "33333333-3333-4333-8333-333333333333",
+                strategy: "session_start_v1",
+                scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
+                detected_stacks: ["stack:bun", "stack:typescript"],
+                skipped_stack_count: 2,
+                skipped_stacks: ["stack:marimo", "stack:python"],
+                text: `# Active memories\n- [${mem1}] (corvus/fact) Run bun run ci before push`,
+                items: [
+                  {
+                    memory_id: mem1,
+                    scope: "corvus",
+                    type: "fact",
+                    content: "Run bun run ci before push",
+                  },
+                ],
+                shown_count: 1,
+                not_shown_count: 0,
+                char_count: 64,
+                max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
+              },
+            }),
+            prompt_context: ({ args }) => {
+              if (args.query === "no hits here") {
+                return {
+                  ok: true,
+                  result: {
+                    degraded: false,
+                    retrieval_id: "44444444-4444-4444-8444-444444444444",
+                    text: "",
+                    items: [],
+                    shown_count: 0,
+                    not_shown_count: 0,
+                  },
+                };
+              }
+              return {
+                ok: true,
+                result: {
+                  degraded: false,
+                  retrieval_id: "55555555-5555-4555-8555-555555555555",
+                  text: "# Relevant memories\n- [mem:bbbb2222] (stack:marimo/fact) Keep cells pure",
+                  items: [{ memory_id: mem2, injected: true }],
+                  shown_count: 1,
+                  not_shown_count: 0,
+                },
+              };
+            },
+          },
+        });
+
+        const { runtime, cmd } = setupCommand(cleanup, {
+          config: { mem: "mem", sessionStartInjection: false, perTurnRecall: true },
+          bridge,
+        });
+        const diagCtx: OmpContext = {
+          cwd: "/tmp/repos/corvus",
+          hasUI: true,
+          ui: { notify: (msg, level) => diagNotices.push({ msg, level }) },
+          sessionManager: new FakeSessionManager("sid-preview-query"),
+        };
+
+        const diagRes = await cmd.handler("inject preview", diagCtx);
+        expect(diagRes.content).toMatch(
+          /scopes=corvus, stack:bun, stack:typescript, global \(detected_stacks=stack:bun, stack:typescript\)/,
+        );
+        expect(diagRes.content).toMatch(/skipped_stack_memories=2 \(stack:marimo, stack:python\)/);
+        expect(diagRes.content).not.toContain("Per-turn recall preview");
+        expect(bridge.calls).toHaveLength(1);
+        expect(bridge.calls[0].args.include_diagnostics).toBe(true);
+
+        const queryRes = await cmd.handler("inject preview marimo reactive cells", diagCtx);
+        expect(queryRes.content).toMatch(
+          /=== Per-turn recall preview \(query="marimo reactive cells", min_score=/,
+        );
+        expect(queryRes.content).toMatch(/retrieval_id=55555555-5555-4555-8555-555555555555/);
+        expect(queryRes.content).toMatch(/stack:marimo\/fact/);
+        expect(diagNotices[1].level).toBe("info");
+        expect(diagNotices[1].msg).toMatch(/per-turn: 1 shown/);
+        expect(bridge.calls).toHaveLength(3);
+        expect(bridge.calls[2].op).toBe("prompt_context");
+        expect(bridge.calls[2].args.query).toBe("marimo reactive cells");
+        expect(bridge.calls[2].args.exclude_memory_ids).toEqual([mem1]);
+        expect(
+          runtime.injector?.statusSnapshot("sid-preview-query", diagCtx).injectedInCurrentSession,
+        ).toBe(false);
+        expect(runtime.citations.resolveTag("sid-preview-query", "mem", "bbbb2222")).toBeNull();
+
+        const emptyPtRes = await cmd.handler("inject preview no hits here", diagCtx);
+        expect(emptyPtRes.content).toMatch(/No additional memories matched above min_score=/);
+      }
     });
 
-    test.for([
-      {
-        label: "degraded ledger",
-        hasSession: true,
-        makeBridge: () =>
-          new InMemoryBridge({
-            handlers: {
-              session_context: () => ({
-                ok: true,
-                result: { degraded: true, reason: "Quack offline", retrieval_id: null, text: "" },
-              }),
-            },
-          }),
-        expected:
-          "Session-start injection preview unavailable: memory ledger unreachable (Quack offline).",
-        expectedCalls: 1,
-      },
-      {
-        label: "bridge error response",
-        hasSession: true,
-        makeBridge: () =>
-          new InMemoryBridge({
-            handlers: {
-              session_context: () => ({
-                ok: false,
-                error: { code: "internal_error", message: "boom" },
-                transportFailure: false,
-              }),
-            },
-          }),
-        expected: "Session-start injection preview failed (internal_error: boom).",
-        expectedCalls: 1,
-      },
-      {
-        label: "missing session manager",
-        hasSession: false,
-        makeBridge: () => new InMemoryBridge(),
-        expected:
-          "Session-start injection preview unavailable (missing active session id from sessionManager).",
-        expectedCalls: 0,
-      },
-    ])(
-      "warns on /corvus inject preview for $label",
-      async ({ hasSession, makeBridge, expected, expectedCalls }, { cleanup }) => {
+    test("warns on /corvus inject preview failures", async ({ cleanup }) => {
+      const cases = [
+        {
+          label: "degraded ledger",
+          hasSession: true,
+          makeBridge: () =>
+            new InMemoryBridge({
+              handlers: {
+                session_context: () => ({
+                  ok: true,
+                  result: { degraded: true, reason: "Quack offline", retrieval_id: null, text: "" },
+                }),
+              },
+            }),
+          expected:
+            "Session-start injection preview unavailable: memory ledger unreachable (Quack offline).",
+          expectedCalls: 1,
+        },
+        {
+          label: "bridge error response",
+          hasSession: true,
+          makeBridge: () =>
+            new InMemoryBridge({
+              handlers: {
+                session_context: () => ({
+                  ok: false,
+                  error: { code: "internal_error", message: "boom" },
+                  transportFailure: false,
+                }),
+              },
+            }),
+          expected: "Session-start injection preview failed (internal_error: boom).",
+          expectedCalls: 1,
+        },
+        {
+          label: "missing session manager",
+          hasSession: false,
+          makeBridge: () => new InMemoryBridge(),
+          expected:
+            "Session-start injection preview unavailable (missing active session id from sessionManager).",
+          expectedCalls: 0,
+        },
+      ];
+
+      for (const { label, hasSession, makeBridge, expected, expectedCalls } of cases) {
         const uiNotices: Array<{ msg: string; level?: string }> = [];
         const ctx: OmpContext = {
           cwd: "/tmp/repos/corvus",
@@ -498,111 +600,10 @@ describe("/corvus slash command", () => {
         const { cmd } = setupCommand(cleanup, { config: { mem: "mem" }, bridge });
 
         const res = await cmd.handler("inject preview", ctx);
-        expect(res.content).toBe(expected);
-        expect(uiNotices[0].level).toBe("warning");
-        expect(bridge.calls).toHaveLength(expectedCalls);
-      },
-    );
-
-    test("renders stack diagnostics and optional per-turn recall preview", async ({ cleanup }) => {
-      const uiNotices: Array<{ msg: string; level?: string }> = [];
-      const mem1 = "019d4e5a-1b2c-7def-89ab-0001aaaa1111";
-      const mem2 = "019d4e5a-1b2c-7def-89ab-0002bbbb2222";
-      const bridge = new InMemoryBridge({
-        handlers: {
-          session_context: ({ args }) => ({
-            ok: true,
-            result: {
-              degraded: false,
-              retrieval_id: "33333333-3333-4333-8333-333333333333",
-              strategy: "session_start_v1",
-              scopes: ["corvus", "stack:bun", "stack:typescript", "global"],
-              detected_stacks: ["stack:bun", "stack:typescript"],
-              skipped_stack_count: 2,
-              skipped_stacks: ["stack:marimo", "stack:python"],
-              text: `# Active memories\n- [${mem1}] (corvus/fact) Run bun run ci before push`,
-              items: [
-                {
-                  memory_id: mem1,
-                  scope: "corvus",
-                  type: "fact",
-                  content: "Run bun run ci before push",
-                },
-              ],
-              shown_count: 1,
-              not_shown_count: 0,
-              char_count: 64,
-              max_chars: typeof args.max_chars === "number" ? args.max_chars : 2400,
-            },
-          }),
-          prompt_context: ({ args }) => {
-            if (args.query === "no hits here") {
-              return {
-                ok: true,
-                result: {
-                  degraded: false,
-                  retrieval_id: "44444444-4444-4444-8444-444444444444",
-                  text: "",
-                  items: [],
-                  shown_count: 0,
-                  not_shown_count: 0,
-                },
-              };
-            }
-            return {
-              ok: true,
-              result: {
-                degraded: false,
-                retrieval_id: "55555555-5555-4555-8555-555555555555",
-                text: "# Relevant memories\n- [mem:bbbb2222] (stack:marimo/fact) Keep cells pure",
-                items: [{ memory_id: mem2, injected: true }],
-                shown_count: 1,
-                not_shown_count: 0,
-              },
-            };
-          },
-        },
-      });
-
-      const { runtime, cmd } = setupCommand(cleanup, {
-        config: { mem: "mem", sessionStartInjection: false, perTurnRecall: true },
-        bridge,
-      });
-      const ctx: OmpContext = {
-        cwd: "/tmp/repos/corvus",
-        hasUI: true,
-        ui: { notify: (msg, level) => uiNotices.push({ msg, level }) },
-        sessionManager: new FakeSessionManager("sid-preview-query"),
-      };
-
-      const diagRes = await cmd.handler("inject preview", ctx);
-      expect(diagRes.content).toMatch(
-        /scopes=corvus, stack:bun, stack:typescript, global \(detected_stacks=stack:bun, stack:typescript\)/,
-      );
-      expect(diagRes.content).toMatch(/skipped_stack_memories=2 \(stack:marimo, stack:python\)/);
-      expect(diagRes.content).not.toContain("Per-turn recall preview");
-      expect(bridge.calls).toHaveLength(1);
-      expect(bridge.calls[0].args.include_diagnostics).toBe(true);
-
-      const queryRes = await cmd.handler("inject preview marimo reactive cells", ctx);
-      expect(queryRes.content).toMatch(
-        /=== Per-turn recall preview \(query="marimo reactive cells", min_score=/,
-      );
-      expect(queryRes.content).toMatch(/retrieval_id=55555555-5555-4555-8555-555555555555/);
-      expect(queryRes.content).toMatch(/stack:marimo\/fact/);
-      expect(uiNotices[1].level).toBe("info");
-      expect(uiNotices[1].msg).toMatch(/per-turn: 1 shown/);
-      expect(bridge.calls).toHaveLength(3);
-      expect(bridge.calls[2].op).toBe("prompt_context");
-      expect(bridge.calls[2].args.query).toBe("marimo reactive cells");
-      expect(bridge.calls[2].args.exclude_memory_ids).toEqual([mem1]);
-      expect(
-        runtime.injector?.statusSnapshot("sid-preview-query", ctx).injectedInCurrentSession,
-      ).toBe(false);
-      expect(runtime.citations.resolveTag("sid-preview-query", "mem", "bbbb2222")).toBeNull();
-
-      const emptyPtRes = await cmd.handler("inject preview no hits here", ctx);
-      expect(emptyPtRes.content).toMatch(/No additional memories matched above min_score=/);
+        expect(res.content, label).toBe(expected);
+        expect(uiNotices[0].level, label).toBe("warning");
+        expect(bridge.calls, label).toHaveLength(expectedCalls);
+      }
     });
 
     test("opens overlay for /corvus inject show and falls back to text when headless", async ({

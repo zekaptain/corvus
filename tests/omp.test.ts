@@ -37,15 +37,17 @@ function captureStderr(fn: () => void): string[] {
 
 describe("omp host adapter", () => {
   describe("projectOf", () => {
-    test.for([
-      { label: "POSIX path", cwd: "/tmp/repos/corvus", expected: "corvus" },
-      { label: "trailing slashes", cwd: "/tmp/repos/corvus///", expected: "corvus" },
-      { label: "Windows path", cwd: "C:\\work\\agent-memory\\", expected: "agent-memory" },
-      { label: "root slash", cwd: "/", expected: undefined },
-      { label: "empty string", cwd: "", expected: undefined },
-      { label: "undefined", cwd: undefined, expected: undefined },
-    ])("extracts project name from $label", ({ cwd, expected }) => {
-      expect(projectOf(cwd)).toBe(expected);
+    test("extracts project name across path formats", () => {
+      for (const { label, cwd, expected } of [
+        { label: "POSIX path", cwd: "/tmp/repos/corvus", expected: "corvus" },
+        { label: "trailing slashes", cwd: "/tmp/repos/corvus///", expected: "corvus" },
+        { label: "Windows path", cwd: "C:\\work\\agent-memory\\", expected: "agent-memory" },
+        { label: "root slash", cwd: "/", expected: undefined },
+        { label: "empty string", cwd: "", expected: undefined },
+        { label: "undefined", cwd: undefined, expected: undefined },
+      ]) {
+        expect(projectOf(cwd), label).toBe(expected);
+      }
     });
   });
 

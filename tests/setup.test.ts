@@ -578,23 +578,23 @@ describe("corvus setup", () => {
       expect(h.installCalls[0].autoCapture).toBe(false);
     });
 
-    test.for([{ argv: ["setup", "--json"] }, { argv: ["setup", "--preset", "nope"] }])(
-      "rejects invalid async setup flags: $argv",
-      async ({ argv }) => {
-        const h = createHarness({ yes: true });
-        const io = { stdout: () => {}, stderr: () => {} };
-        expect(await runCliAsync([...argv], io, { setupDeps: h.deps })).toBe(1);
-      },
-    );
-
-    test.for([
-      { argv: ["setup"] },
-      { argv: ["install", "--yes", "--dir", FAKE_EXT_DIR] },
-      { argv: ["status", "--dry-run", "--dir", FAKE_EXT_DIR] },
-      { argv: ["doctor", "--yes"] },
-    ])("rejects invalid sync CLI flags: $argv", ({ argv }) => {
+    test("rejects invalid async and sync CLI flags", async () => {
       const io = { stdout: () => {}, stderr: () => {} };
-      expect(runCli([...argv], io)).toBe(1);
+      for (const argv of [
+        ["setup", "--json"],
+        ["setup", "--preset", "nope"],
+      ]) {
+        const h = createHarness({ yes: true });
+        expect(await runCliAsync([...argv], io, { setupDeps: h.deps }), argv.join(" ")).toBe(1);
+      }
+      for (const argv of [
+        ["setup"],
+        ["install", "--yes", "--dir", FAKE_EXT_DIR],
+        ["status", "--dry-run", "--dir", FAKE_EXT_DIR],
+        ["doctor", "--yes"],
+      ]) {
+        expect(runCli([...argv], io), argv.join(" ")).toBe(1);
+      }
     });
   });
 });

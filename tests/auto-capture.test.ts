@@ -35,39 +35,48 @@ describe("AutoCaptureController", () => {
   });
 
   describe("onUserMessage", () => {
-    test.for([
-      {
-        label: "disabled controller",
-        enabled: false,
-        text: "A valid prompt over 16 chars",
-        sub: false,
-      },
-      { label: "subagent context", enabled: true, text: "A valid prompt over 16 chars", sub: true },
-      { label: "empty string", enabled: true, text: "", sub: false },
-      { label: "whitespace only", enabled: true, text: "                 ", sub: false },
-      {
-        label: "prompt shorter than minimum",
-        enabled: true,
-        text: "x".repeat(MIN_AUTO_CAPTURE_CHARS - 1),
-        sub: false,
-      },
-      { label: "slash command", enabled: true, text: "/corvus status --verbose", sub: false },
-    ])("skips $label", ({ enabled, text, sub }) => {
-      const bridge = new InMemoryBridge();
-      const ctrl = new AutoCaptureController(bridge, { enabled });
-      const ctx: OmpContext = {
-        cwd: "/tmp/corvus",
-        ...(sub ? { agent: { kind: "sub", depth: 1, parentId: "p-1" } } : {}),
-      };
+    test("skips disabled, subagent, empty, short, and slash prompts", () => {
+      const cases = [
+        {
+          label: "disabled controller",
+          enabled: false,
+          text: "A valid prompt over 16 chars",
+          sub: false,
+        },
+        {
+          label: "subagent context",
+          enabled: true,
+          text: "A valid prompt over 16 chars",
+          sub: true,
+        },
+        { label: "empty string", enabled: true, text: "", sub: false },
+        { label: "whitespace only", enabled: true, text: "                 ", sub: false },
+        {
+          label: "prompt shorter than minimum",
+          enabled: true,
+          text: "x".repeat(MIN_AUTO_CAPTURE_CHARS - 1),
+          sub: false,
+        },
+        { label: "slash command", enabled: true, text: "/corvus status --verbose", sub: false },
+      ];
 
-      const dispatched = ctrl.onUserMessage(
-        { harnessSessionId: "sid-1", cwd: "/tmp/corvus" },
-        text,
-        "msg-1",
-        ctx,
-      );
-      expect(dispatched).toBe(false);
-      expect(bridge.calls).toHaveLength(0);
+      for (const { label, enabled, text, sub } of cases) {
+        const bridge = new InMemoryBridge();
+        const ctrl = new AutoCaptureController(bridge, { enabled });
+        const ctx: OmpContext = {
+          cwd: "/tmp/corvus",
+          ...(sub ? { agent: { kind: "sub", depth: 1, parentId: "p-1" } } : {}),
+        };
+
+        const dispatched = ctrl.onUserMessage(
+          { harnessSessionId: "sid-1", cwd: "/tmp/corvus" },
+          text,
+          "msg-1",
+          ctx,
+        );
+        expect(dispatched, label).toBe(false);
+        expect(bridge.calls, label).toHaveLength(0);
+      }
     });
 
     test("dispatches extract_turn with trimmed text and swallows rejected calls", async () => {
@@ -127,80 +136,83 @@ describe("AutoCaptureController", () => {
   });
 
   describe("onCompacting", () => {
-    test.for([
-      {
-        label: "preparation previousSummary, messagesToSummarize, and turnPrefixMessages",
-        payload: {
-          preparation: {
-            previousSummary: "Prior architecture decisions.",
-            messagesToSummarize: [
-              { role: "system", content: "ignored system prompt" },
-              { role: "user", content: "Keep capture hooks synchronous." },
-            ],
-            turnPrefixMessages: [{ role: "assistant", content: "Confirmed, returning undefined." }],
-          },
-        } as OmpHookPayload,
-        expectedSubstrings: [
-          "Prior architecture decisions.",
-          "[user]: Keep capture hooks synchronous.",
-          "[assistant]: Confirmed, returning undefined.",
-        ],
-        forbiddenSubstrings: ["ignored system prompt"],
-      },
-      {
-        label: "payload.messages fallback",
-        payload: {
-          messages: [
-            { role: "toolResult", content: "ignored tool output" },
-            { role: "user", content: "Use Bun test fixtures for cleanup." },
-            { role: "assistant", content: "Will use test.extend fixtures." },
-          ],
-        } as OmpHookPayload,
-        expectedSubstrings: [
-          "[user]: Use Bun test fixtures for cleanup.",
-          "[assistant]: Will use test.extend fixtures.",
-        ],
-        forbiddenSubstrings: ["ignored tool output"],
-      },
-      {
-        label: "payload.branchEntries fallback",
-        payload: {
-          branchEntries: [
-            { type: "custom", id: "c-1" },
-            {
-              type: "message",
-              id: "m-1",
-              message: { role: "user", content: "Branch entry preference text." },
+    test("extracts compaction summary across payload fallbacks", () => {
+      const cases = [
+        {
+          label: "preparation previousSummary, messagesToSummarize, and turnPrefixMessages",
+          payload: {
+            preparation: {
+              previousSummary: "Prior architecture decisions.",
+              messagesToSummarize: [
+                { role: "system", content: "ignored system prompt" },
+                { role: "user", content: "Keep capture hooks synchronous." },
+              ],
+              turnPrefixMessages: [
+                { role: "assistant", content: "Confirmed, returning undefined." },
+              ],
             },
+          } as OmpHookPayload,
+          expectedSubstrings: [
+            "Prior architecture decisions.",
+            "[user]: Keep capture hooks synchronous.",
+            "[assistant]: Confirmed, returning undefined.",
           ],
-        } as OmpHookPayload,
-        expectedSubstrings: ["[user]: Branch entry preference text."],
-        forbiddenSubstrings: [],
-      },
-      {
-        label: "compactionEntry.summary fallback",
-        payload: {
-          compactionEntry: {
-            summary: "Full compaction summary text here.",
-            shortSummary: "Short summary ignored when summary exists.",
-          },
-        } as OmpHookPayload,
-        expectedSubstrings: ["Full compaction summary text here."],
-        forbiddenSubstrings: ["Short summary ignored"],
-      },
-      {
-        label: "compactionEntry.shortSummary fallback",
-        payload: {
-          compactionEntry: {
-            shortSummary: "Short compaction fallback summary.",
-          },
-        } as OmpHookPayload,
-        expectedSubstrings: ["Short compaction fallback summary."],
-        forbiddenSubstrings: [],
-      },
-    ])(
-      "extracts compaction summary from $label",
-      ({ payload, expectedSubstrings, forbiddenSubstrings }) => {
+          forbiddenSubstrings: ["ignored system prompt"],
+        },
+        {
+          label: "payload.messages fallback",
+          payload: {
+            messages: [
+              { role: "toolResult", content: "ignored tool output" },
+              { role: "user", content: "Use Bun test fixtures for cleanup." },
+              { role: "assistant", content: "Will use test.extend fixtures." },
+            ],
+          } as OmpHookPayload,
+          expectedSubstrings: [
+            "[user]: Use Bun test fixtures for cleanup.",
+            "[assistant]: Will use test.extend fixtures.",
+          ],
+          forbiddenSubstrings: ["ignored tool output"],
+        },
+        {
+          label: "payload.branchEntries fallback",
+          payload: {
+            branchEntries: [
+              { type: "custom", id: "c-1" },
+              {
+                type: "message",
+                id: "m-1",
+                message: { role: "user", content: "Branch entry preference text." },
+              },
+            ],
+          } as OmpHookPayload,
+          expectedSubstrings: ["[user]: Branch entry preference text."],
+          forbiddenSubstrings: [],
+        },
+        {
+          label: "compactionEntry.summary fallback",
+          payload: {
+            compactionEntry: {
+              summary: "Full compaction summary text here.",
+              shortSummary: "Short summary ignored when summary exists.",
+            },
+          } as OmpHookPayload,
+          expectedSubstrings: ["Full compaction summary text here."],
+          forbiddenSubstrings: ["Short summary ignored"],
+        },
+        {
+          label: "compactionEntry.shortSummary fallback",
+          payload: {
+            compactionEntry: {
+              shortSummary: "Short compaction fallback summary.",
+            },
+          } as OmpHookPayload,
+          expectedSubstrings: ["Short compaction fallback summary."],
+          forbiddenSubstrings: [],
+        },
+      ];
+
+      for (const { label, payload, expectedSubstrings, forbiddenSubstrings } of cases) {
         const bridge = new InMemoryBridge();
         const ctrl = new AutoCaptureController(bridge, { enabled: true });
         const sm = new FakeSessionManager("sid-compact-src", {
@@ -208,17 +220,17 @@ describe("AutoCaptureController", () => {
         });
         const ctx: OmpContext = { cwd: "/tmp/corvus", sessionManager: sm };
 
-        expect(ctrl.onCompacting("session_before_compact", payload, ctx)).toBe(true);
-        expect(bridge.calls).toHaveLength(1);
+        expect(ctrl.onCompacting("session_before_compact", payload, ctx), label).toBe(true);
+        expect(bridge.calls, label).toHaveLength(1);
         const summary = String(bridge.calls[0].args.summary);
         for (const sub of expectedSubstrings) {
-          expect(summary).toContain(sub);
+          expect(summary, label).toContain(sub);
         }
         for (const sub of forbiddenSubstrings) {
-          expect(summary).not.toContain(sub);
+          expect(summary, label).not.toContain(sub);
         }
-      },
-    );
+      }
+    });
 
     test("truncates compaction summaries at 8000 characters", () => {
       const bridge = new InMemoryBridge();

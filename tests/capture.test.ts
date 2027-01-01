@@ -475,38 +475,37 @@ describe("OmpMapper", () => {
       expect(sigOutcome.payload?.result_kind).toBe("interrupted");
     });
 
-    test.for([
-      {
-        label: "aborted on agent_end",
-        stopReason: "aborted",
-        closedBy: "agent_end" as const,
-        errorMessage: "Stopped by parent agent",
-        expectedStatus: "cancelled" as string | undefined,
-      },
-      {
-        label: "error on agent_end",
-        stopReason: "error",
-        closedBy: "agent_end" as const,
-        errorMessage: "400 request exceeds context window",
-        expectedStatus: "error" as string | undefined,
-      },
-      {
-        label: "error on session_shutdown",
-        stopReason: "error",
-        closedBy: "session_shutdown" as const,
-        errorMessage: "400 provider error",
-        expectedStatus: "error" as string | undefined,
-      },
-      {
-        label: "length on agent_end omits outcome_status",
-        stopReason: "length",
-        closedBy: "agent_end" as const,
-        errorMessage: undefined,
-        expectedStatus: undefined,
-      },
-    ])(
-      "emits canonical outcome_status for $label",
-      ({ stopReason, closedBy, errorMessage, expectedStatus }) => {
+    test("emits canonical outcome_status across stop reasons", () => {
+      for (const { label, stopReason, closedBy, errorMessage, expectedStatus } of [
+        {
+          label: "aborted on agent_end",
+          stopReason: "aborted",
+          closedBy: "agent_end" as const,
+          errorMessage: "Stopped by parent agent",
+          expectedStatus: "cancelled" as string | undefined,
+        },
+        {
+          label: "error on agent_end",
+          stopReason: "error",
+          closedBy: "agent_end" as const,
+          errorMessage: "400 request exceeds context window",
+          expectedStatus: "error" as string | undefined,
+        },
+        {
+          label: "error on session_shutdown",
+          stopReason: "error",
+          closedBy: "session_shutdown" as const,
+          errorMessage: "400 provider error",
+          expectedStatus: "error" as string | undefined,
+        },
+        {
+          label: "length on agent_end omits outcome_status",
+          stopReason: "length",
+          closedBy: "agent_end" as const,
+          errorMessage: undefined,
+          expectedStatus: undefined,
+        },
+      ]) {
         const mapper = new OmpMapper({ clock: fixedClock() });
         const sm = new FakeSessionManager(
           `sid-${stopReason}-${closedBy}`,
@@ -528,19 +527,19 @@ describe("OmpMapper", () => {
         const out = mapper.handle(closedBy, {}, ctx);
         const outcome = mustDefine(
           out.find((r) => r.kind === "outcome"),
-          "outcome",
+          `outcome (${label})`,
         );
 
-        expect(outcome.payload?.closed_by).toBe(closedBy);
-        expect(outcome.payload?.stop_reason).toBe(stopReason);
+        expect(outcome.payload?.closed_by, label).toBe(closedBy);
+        expect(outcome.payload?.stop_reason, label).toBe(stopReason);
         if (expectedStatus === undefined) {
-          expect(outcome.payload?.outcome_status).toBeUndefined();
-          expect("outcome_status" in (outcome.payload ?? {})).toBe(false);
+          expect(outcome.payload?.outcome_status, label).toBeUndefined();
+          expect("outcome_status" in (outcome.payload ?? {}), label).toBe(false);
         } else {
-          expect(outcome.payload?.outcome_status).toBe(expectedStatus);
+          expect(outcome.payload?.outcome_status, label).toBe(expectedStatus);
         }
-      },
-    );
+      }
+    });
   });
 
   describe("session lifecycle", () => {
@@ -956,9 +955,8 @@ describe("OmpMapper", () => {
       expect([...CORVUS_NATIVE_TOOLS]).toEqual([...MEMORY_TOOL_NAMES]);
     });
 
-    test.for([...CORVUS_NATIVE_TOOLS].map((toolName) => ({ toolName })))(
-      "tags native $toolName calls and results",
-      ({ toolName }) => {
+    test("tags native tools and leaves generic built-ins untagged", () => {
+      for (const toolName of CORVUS_NATIVE_TOOLS) {
         const mapper = new OmpMapper({ harnessVersion: "19.2.1", clock: fixedClock() });
         const sm = new FakeSessionManager(`sid-${toolName}`, `/tmp/${toolName}.jsonl`);
         const ctx = makeCtx(sm);
@@ -993,18 +991,15 @@ describe("OmpMapper", () => {
           1,
         );
 
-        expect(callRecords).toHaveLength(1);
-        expect(resRecords).toHaveLength(1);
-        expect(callRecords[0].payload?.extension).toBe("corvus");
-        expect(callRecords[0].payload?.memory_op).toBe(toolName);
-        expect(resRecords[0].payload?.extension).toBe("corvus");
-        expect(resRecords[0].payload?.memory_op).toBe(toolName);
-      },
-    );
+        expect(callRecords, toolName).toHaveLength(1);
+        expect(resRecords, toolName).toHaveLength(1);
+        expect(callRecords[0].payload?.extension, toolName).toBe("corvus");
+        expect(callRecords[0].payload?.memory_op, toolName).toBe(toolName);
+        expect(resRecords[0].payload?.extension, toolName).toBe("corvus");
+        expect(resRecords[0].payload?.memory_op, toolName).toBe(toolName);
+      }
 
-    test.for([{ toolName: "bash" }, { toolName: "read" }])(
-      "leaves generic built-in $toolName untagged",
-      ({ toolName }) => {
+      for (const toolName of ["bash", "read"]) {
         const mapper = new OmpMapper({ harnessVersion: "19.2.1", clock: fixedClock() });
         const sm = new FakeSessionManager(`sid-${toolName}`, `/tmp/${toolName}.jsonl`);
         const ctx = makeCtx(sm);
@@ -1033,44 +1028,47 @@ describe("OmpMapper", () => {
           1,
         );
 
-        expect(callRecords[0].payload?.extension).toBeUndefined();
-        expect(callRecords[0].payload?.memory_op).toBeUndefined();
-        expect(resRecords[0].payload?.extension).toBeUndefined();
-        expect(resRecords[0].payload?.memory_op).toBeUndefined();
-      },
-    );
+        expect(callRecords[0].payload?.extension, toolName).toBeUndefined();
+        expect(callRecords[0].payload?.memory_op, toolName).toBeUndefined();
+        expect(resRecords[0].payload?.extension, toolName).toBeUndefined();
+        expect(resRecords[0].payload?.memory_op, toolName).toBeUndefined();
+      }
+    });
 
-    test.for(
-      (["memory_search", "memory_inspect", "memory_write", "memory_review"] as const).map(
-        (toolName) => ({ toolName }),
-      ),
-    )("does not misclassify MCP-shadowed $toolName as Corvus native", ({ toolName }) => {
-      const mapper = new OmpMapper({ harnessVersion: "19.2.1", clock: fixedClock() });
-      const sm = new FakeSessionManager(`sid-mcp-${toolName}`, `/tmp/mcp-${toolName}.jsonl`);
-      const ctx = makeCtx(sm);
-      mapper.handle("session_start", { type: "session_start" }, ctx, 1);
+    test("does not misclassify MCP-shadowed memory tools as Corvus native", () => {
+      for (const toolName of [
+        "memory_search",
+        "memory_inspect",
+        "memory_write",
+        "memory_review",
+      ] as const) {
+        const mapper = new OmpMapper({ harnessVersion: "19.2.1", clock: fixedClock() });
+        const sm = new FakeSessionManager(`sid-mcp-${toolName}`, `/tmp/mcp-${toolName}.jsonl`);
+        const ctx = makeCtx(sm);
+        mapper.handle("session_start", { type: "session_start" }, ctx, 1);
 
-      const mcpMsg = {
-        role: "toolResult",
-        toolCallId: `call_mcp_${toolName}`,
-        toolName,
-        content: [{ type: "text", text: "{}" }],
-        details: { serverName: "other-mcp", mcpToolName: toolName },
-        isError: false,
-        timestamp: 1795575576000,
-      };
-      sm.push({ type: "message", id: `msg_mcp_${toolName}`, message: mcpMsg });
-      const records = mapper.handle(
-        "message_end",
-        { type: "message_end", message: mcpMsg },
-        ctx,
-        1,
-      );
+        const mcpMsg = {
+          role: "toolResult",
+          toolCallId: `call_mcp_${toolName}`,
+          toolName,
+          content: [{ type: "text", text: "{}" }],
+          details: { serverName: "other-mcp", mcpToolName: toolName },
+          isError: false,
+          timestamp: 1795575576000,
+        };
+        sm.push({ type: "message", id: `msg_mcp_${toolName}`, message: mcpMsg });
+        const records = mapper.handle(
+          "message_end",
+          { type: "message_end", message: mcpMsg },
+          ctx,
+          1,
+        );
 
-      expect(records).toHaveLength(1);
-      expect(records[0].payload?.mcp_server).toBe("other-mcp");
-      expect(records[0].payload?.extension).toBeUndefined();
-      expect(records[0].payload?.memory_op).toBeUndefined();
+        expect(records, toolName).toHaveLength(1);
+        expect(records[0].payload?.mcp_server, toolName).toBe("other-mcp");
+        expect(records[0].payload?.extension, toolName).toBeUndefined();
+        expect(records[0].payload?.memory_op, toolName).toBeUndefined();
+      }
     });
   });
 
@@ -1376,39 +1374,41 @@ describe("OmpMapper", () => {
       });
     });
 
-    test.for([
-      { label: "string details", details: "not-an-object" as unknown },
-      { label: "array details", details: ["not-an-object"] as unknown },
-      { label: "null details", details: null as unknown },
-      { label: "string toolCommands", details: { toolCommands: "not-an-array" } as unknown },
-      { label: "object toolCommands", details: { toolCommands: { tool: "bad" } } as unknown },
-      { label: "null toolCommands", details: { toolCommands: null } as unknown },
-      { label: "empty toolCommands", details: { toolCommands: [] } as unknown },
-      { label: "non-object items", details: { toolCommands: [null, "bad", 42, []] } as unknown },
-    ])("omits tool_commands for malformed $label", ({ details }) => {
-      const mapper = new OmpMapper({ clock: fixedClock() });
-      const sm = new FakeSessionManager("sid-malformed", "/tmp/malformed.jsonl");
-      const ctx = makeCtx(sm);
-      mapper.handle("session_start", {}, ctx, 1);
+    test("omits tool_commands for malformed details payloads", () => {
+      for (const { label, details } of [
+        { label: "string details", details: "not-an-object" as unknown },
+        { label: "array details", details: ["not-an-object"] as unknown },
+        { label: "null details", details: null as unknown },
+        { label: "string toolCommands", details: { toolCommands: "not-an-array" } as unknown },
+        { label: "object toolCommands", details: { toolCommands: { tool: "bad" } } as unknown },
+        { label: "null toolCommands", details: { toolCommands: null } as unknown },
+        { label: "empty toolCommands", details: { toolCommands: [] } as unknown },
+        { label: "non-object items", details: { toolCommands: [null, "bad", 42, []] } as unknown },
+      ]) {
+        const mapper = new OmpMapper({ clock: fixedClock() });
+        const sm = new FakeSessionManager("sid-malformed", "/tmp/malformed.jsonl");
+        const ctx = makeCtx(sm);
+        mapper.handle("session_start", {}, ctx, 1);
 
-      const records = mapper.handle(
-        "message_end",
-        {
-          message: {
-            role: "toolResult",
-            toolCallId: "bash_bad",
-            toolName: "bash",
-            isError: false,
-            timestamp: 1795575583000,
-            content: [{ type: "text", text: "ok" }],
-            details: details as Record<string, unknown>,
+        const records = mapper.handle(
+          "message_end",
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "bash_bad",
+              toolName: "bash",
+              isError: false,
+              timestamp: 1795575583000,
+              content: [{ type: "text", text: "ok" }],
+              details: details as Record<string, unknown>,
+            },
           },
-        },
-        ctx,
-        1,
-      );
-      expect(records).toHaveLength(1);
-      expect("tool_commands" in (records[0].payload ?? {})).toBe(false);
+          ctx,
+          1,
+        );
+        expect(records, label).toHaveLength(1);
+        expect("tool_commands" in (records[0].payload ?? {}), label).toBe(false);
+      }
     });
 
     test("preserves top-level MCP metadata with sanitized commands", () => {

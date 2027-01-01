@@ -362,9 +362,10 @@ describe("session-start injection", () => {
     expect(tinyMsg.content.length).toBeLessThanOrEqual(45);
   });
 
-  test.for([{ sid: "sid-resumed" }, { sid: "sid-forked-new" }])(
-    "skips injection when $sid already has corvus-memory",
-    async ({ sid }, { cleanup }) => {
+  test("skips injection when resumed or forked session already has corvus-memory", async ({
+    cleanup,
+  }) => {
+    for (const sid of ["sid-resumed", "sid-forked-new"]) {
       const bridge = makeOkContextBridge();
       const { runtime, pi } = setupRuntime(cleanup, {
         config: { mem: "mem", sessionStartInjection: true },
@@ -377,13 +378,14 @@ describe("session-start injection", () => {
       ]);
       expect(
         await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), makeCtx(sm)),
+        sid,
       ).toEqual([undefined]);
-      expect(bridge.calls).toHaveLength(0);
-      expect(runtime.injector?.statusSnapshot(sid, makeCtx(sm)).injectedInCurrentSession).toBe(
+      expect(bridge.calls, sid).toHaveLength(0);
+      expect(runtime.injector?.statusSnapshot(sid, makeCtx(sm)).injectedInCurrentSession, sid).toBe(
         true,
       );
-    },
-  );
+    }
+  });
 
   test("re-injects on uninjected branch and after each compaction", async ({ cleanup }) => {
     const bridge = makeOkContextBridge();
@@ -522,9 +524,8 @@ describe("session-start injection", () => {
     expect(bridgeTimeout.calls).toHaveLength(1);
   });
 
-  test.for([{ scenario: "degraded" as const }, { scenario: "error_response" as const }])(
-    "warns via UI once on $scenario response",
-    async ({ scenario }, { cleanup }) => {
+  test("warns via UI once on degraded and error_response responses", async ({ cleanup }) => {
+    for (const scenario of ["degraded", "error_response"] as const) {
       const uiNotices: Array<{ msg: string; level?: string }> = [];
       const bridge = new InMemoryBridge({
         handlers: {
@@ -564,28 +565,32 @@ describe("session-start injection", () => {
             makeBeforeAgentStartPayload(),
             makeCtx(makeSessionManager(sid), { hasUI: true, ui }),
           ),
+          sid,
         ).toEqual([undefined]);
       }
-      expect(uiNotices).toHaveLength(1);
-      expect(uiNotices[0].level).toBe("warning");
-      expect(bridge.calls).toHaveLength(2);
-    },
-  );
+      expect(uiNotices, scenario).toHaveLength(1);
+      expect(uiNotices[0].level, scenario).toBe("warning");
+      expect(bridge.calls, scenario).toHaveLength(2);
+    }
+  });
 
-  test.for([
-    { label: "missing sessionManager", sm: undefined },
-    { label: "blank sessionId", sm: "" },
-  ])("skips injection on $label", async ({ sm }, { cleanup }) => {
+  test("skips injection on missing sessionManager or blank sessionId", async ({ cleanup }) => {
     const bridge = makeOkContextBridge();
     const { pi } = setupRuntime(cleanup, {
       config: { mem: "mem", sessionStartInjection: true },
       bridge,
       report: () => undefined,
     });
-    const manager = sm === undefined ? undefined : makeSessionManager(sm);
-    expect(
-      await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), makeCtx(manager)),
-    ).toEqual([undefined]);
+    for (const { label, sm } of [
+      { label: "missing sessionManager", sm: undefined },
+      { label: "blank sessionId", sm: "" },
+    ]) {
+      const manager = sm === undefined ? undefined : makeSessionManager(sm);
+      expect(
+        await pi.emitAsync("before_agent_start", makeBeforeAgentStartPayload(), makeCtx(manager)),
+        label,
+      ).toEqual([undefined]);
+    }
     expect(bridge.calls).toHaveLength(0);
   });
 
@@ -973,62 +978,63 @@ describe("preview diagnostics", () => {
     expect(missingSidBridge.calls).toHaveLength(0);
   });
 
-  test.for([
-    {
-      label: "degraded response",
-      makeBridge: () =>
-        new InMemoryBridge({
-          handlers: {
-            session_context: () => ({
-              ok: true,
-              result: { degraded: true, reason: "Quack offline" },
-            }),
+  test("maps degraded, structured error, and rejected bridge calls without warning on preview", async () => {
+    const ctx = makeCtx(makeSessionManager("sid-preview-fail"), { cwd: "/tmp/repos/corvus/" });
+    const cases = [
+      {
+        label: "degraded response",
+        makeBridge: () =>
+          new InMemoryBridge({
+            handlers: {
+              session_context: () => ({
+                ok: true,
+                result: { degraded: true, reason: "Quack offline" },
+              }),
+            },
+          }),
+        expectedKind: "degraded" as const,
+        expectedWarning: /Quack offline/,
+      },
+      {
+        label: "structured error",
+        makeBridge: () =>
+          new InMemoryBridge({
+            handlers: {
+              session_context: () => ({
+                ok: false,
+                error: { code: "internal_error", message: "boom" },
+                transportFailure: false,
+              }),
+            },
+          }),
+        expectedKind: "error" as const,
+        expectedWarning: /internal_error: boom/,
+      },
+      {
+        label: "rejected bridge call",
+        makeBridge: () => ({
+          call: async () => {
+            throw new Error("unexpected socket crash");
           },
+          statusSnapshot: () => ({
+            running: false,
+            pid: null,
+            pendingRequests: 0,
+            totalCalls: 1,
+            failedCalls: 1,
+            closed: false,
+            lastError: "unexpected socket crash",
+            healthy: false,
+          }),
+          disconnectIdle: () => undefined,
+          close: () => undefined,
         }),
-      expectedKind: "degraded" as const,
-      expectedWarning: /Quack offline/,
-    },
-    {
-      label: "structured error",
-      makeBridge: () =>
-        new InMemoryBridge({
-          handlers: {
-            session_context: () => ({
-              ok: false,
-              error: { code: "internal_error", message: "boom" },
-              transportFailure: false,
-            }),
-          },
-        }),
-      expectedKind: "error" as const,
-      expectedWarning: /internal_error: boom/,
-    },
-    {
-      label: "rejected bridge call",
-      makeBridge: () => ({
-        call: async () => {
-          throw new Error("unexpected socket crash");
-        },
-        statusSnapshot: () => ({
-          running: false,
-          pid: null,
-          pendingRequests: 0,
-          totalCalls: 1,
-          failedCalls: 1,
-          closed: false,
-          lastError: "unexpected socket crash",
-          healthy: false,
-        }),
-        disconnectIdle: () => undefined,
-        close: () => undefined,
-      }),
-      expectedKind: "error" as const,
-      expectedWarning: /unexpected socket crash/,
-    },
-  ])(
-    "maps $label without warning during preview",
-    async ({ makeBridge, expectedKind, expectedWarning }) => {
-      const ctx = makeCtx(makeSessionManager("sid-preview-fail"), { cwd: "/tmp/repos/corvus/" });
+        expectedKind: "error" as const,
+        expectedWarning: /unexpected socket crash/,
+      },
+    ];
+
+    for (const { label, makeBridge, expectedKind, expectedWarning } of cases) {
       const warnings: string[] = [];
       const inj = new SessionStartInjector(
         makeBridge(),
@@ -1036,11 +1042,11 @@ describe("preview diagnostics", () => {
         (m) => warnings.push(m),
       );
       const preview = await inj.preview(ctx);
-      expect(preview.kind).toBe(expectedKind);
-      expect(warnings).toEqual([]);
-      expect(await inj.handleBeforeAgentStart(ctx)).toBeUndefined();
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toMatch(expectedWarning);
-    },
-  );
+      expect(preview.kind, label).toBe(expectedKind);
+      expect(warnings, label).toEqual([]);
+      expect(await inj.handleBeforeAgentStart(ctx), label).toBeUndefined();
+      expect(warnings, label).toHaveLength(1);
+      expect(warnings[0], label).toMatch(expectedWarning);
+    }
+  });
 });
