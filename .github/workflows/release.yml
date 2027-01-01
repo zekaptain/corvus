@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify Version and CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Verify package.json, CORVUS_VERSION, and tag match
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          bun -e '
+            import pkg from "./package.json";
+            import { CORVUS_VERSION } from "./src/constants.ts";
+            if (pkg.version !== CORVUS_VERSION) {
+              console.error(`Version mismatch: package.json=${pkg.version} constants.ts=${CORVUS_VERSION}`);
+              process.exit(1);
+            }
+            const eventName = process.env.EVENT_NAME;
+            const refName = process.env.REF_NAME;
+            if (eventName === "push" && refName !== `v${CORVUS_VERSION}`) {
+              console.error(`Tag mismatch: tag=${refName} expected=v${CORVUS_VERSION}`);
+              process.exit(1);
+            }
+            console.log(`Version verified: v${CORVUS_VERSION}`);
+          '
+      - run: bun run ci
+
+  build-macos:
+    name: Build macOS Binaries
+    needs: verify-version
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Build corvus-darwin-arm64
+        run: bun run build:binary -- --outfile dist/corvus-darwin-arm64
+      - name: Sign and verify corvus-darwin-arm64
+        run: |
+          codesign --force --sign - dist/corvus-darwin-arm64
+          codesign --verify --verbose=2 dist/corvus-darwin-arm64
+      - name: Smoke-test corvus-darwin-arm64 in isolation
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cp dist/corvus-darwin-arm64 "$tmp/corvus"
+          mkdir -p "$tmp/ext" "$tmp/home"
+          printf '#!/bin/sh\ncat >/dev/null\n' > "$tmp/mem"
+          chmod 0755 "$tmp/mem"
+          "$tmp/corvus" --version
+          "$tmp/corvus" install --dir "$tmp/ext" --mem "$tmp/mem" --home "$tmp/home" --preset full
+          "$tmp/corvus" status --dir "$tmp/ext" --json
+          "$tmp/corvus" doctor --dir "$tmp/ext" --home "$tmp/home" --json || true
+          "$tmp/corvus" uninstall --dir "$tmp/ext"
+      - name: Build corvus-darwin-x64
+        run: bun run build:binary -- --target=bun-darwin-x64 --outfile dist/corvus-darwin-x64
+      - name: Sign and verify corvus-darwin-x64
+        run: |
+          codesign --force --sign - dist/corvus-darwin-x64
+          codesign --verify --verbose=2 dist/corvus-darwin-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corvus-macos
+          path: |
+            dist/corvus-darwin-arm64
+            dist/corvus-darwin-x64
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Binaries
+    needs: verify-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Build corvus-linux-x64
+        run: bun run build:binary -- --outfile dist/corvus-linux-x64
+      - name: Smoke-test corvus-linux-x64 in isolation
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cp dist/corvus-linux-x64 "$tmp/corvus"
+          mkdir -p "$tmp/ext" "$tmp/home"
+          printf '#!/bin/sh\ncat >/dev/null\n' > "$tmp/mem"
+          chmod 0755 "$tmp/mem"
+          "$tmp/corvus" --version
+          "$tmp/corvus" install --dir "$tmp/ext" --mem "$tmp/mem" --home "$tmp/home" --preset full
+          "$tmp/corvus" status --dir "$tmp/ext" --json
+          "$tmp/corvus" doctor --dir "$tmp/ext" --home "$tmp/home" --json || true
+          "$tmp/corvus" uninstall --dir "$tmp/ext"
+      - name: Build corvus-linux-arm64
+        run: bun run build:binary -- --target=bun-linux-arm64 --outfile dist/corvus-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corvus-linux
+          path: |
+            dist/corvus-linux-x64
+            dist/corvus-linux-arm64
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum corvus-darwin-arm64 corvus-darwin-x64 corvus-linux-arm64 corvus-linux-x64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            dist/corvus-darwin-arm64 \
+            dist/corvus-darwin-x64 \
+            dist/corvus-linux-arm64 \
+            dist/corvus-linux-x64 \
+            dist/SHA256SUMS.txt \
+            --title "$TAG" \
+            --generate-notes
