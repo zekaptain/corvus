@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import {
   type CommandResult,
-  DUCKDB_EXTENSIONS_SQL,
+  type DirEntry,
   type DoctorDeps,
   runDoctor,
 } from "../src/cli/doctor.ts";
@@ -61,13 +61,6 @@ function healthyServiceJson(overrides: Record<string, unknown> = {}): string {
   });
 }
 
-function healthyExtensionsJson(): string {
-  return JSON.stringify([
-    { extension_name: "fts", installed: true, loaded: true },
-    { extension_name: "quack", installed: true, loaded: true },
-  ]);
-}
-
 function createFakeDeps(
   overrides: Partial<DoctorDeps> = {},
   options: {
@@ -75,8 +68,10 @@ function createFakeDeps(
     installedCfg?: InstalledConfigValues | null;
     statusResult?: StatusResult;
     existsSet?: Set<string>;
+    dirEntries?: Record<string, DirEntry[]>;
     executables?: Record<string, string | undefined>;
     executableFiles?: Set<string>;
+    env?: Record<string, string | undefined>;
   } = {},
 ): { deps: DoctorDeps; calls: Array<{ command: string; args: string[] }> } {
   const calls: Array<{ command: string; args: string[] }> = [];
@@ -88,6 +83,7 @@ function createFakeDeps(
   const existsSet =
     options.existsSet ??
     new Set([join(FAKE_MEM_HOME, "memory.duckdb"), join(FAKE_MEM_HOME, "token")]);
+  const dirEntries = options.dirEntries ?? {};
 
   const defaultCommand = (command: string, args: string[]): CommandResult => {
     if (command === FAKE_OMP_BIN && args[0] === "--version") {
@@ -106,10 +102,6 @@ function createFakeDeps(
         stderr: "",
       };
     }
-    if (args.includes("sql") && args.includes("--json")) {
-      assert.equal(args[args.length - 1], DUCKDB_EXTENSIONS_SQL);
-      return { exitCode: 0, stdout: healthyExtensionsJson(), stderr: "" };
-    }
     if (args.includes("spool") && args.includes("status")) {
       return { exitCode: 0, stdout: "spool is empty\n", stderr: "" };
     }
@@ -125,9 +117,10 @@ function createFakeDeps(
     findExecutable: (cmd) => executables[cmd],
     isExecutable: (filePath) => executableFiles.has(filePath),
     exists: (filePath) => existsSet.has(filePath),
+    listDir: (dirPath) => dirEntries[dirPath] ?? [],
     readInstalledConfig: () => options.installedCfg ?? null,
     getStatus: () => options.statusResult ?? healthyStatus(),
-    env: {},
+    env: options.env ?? {},
     homedir: () => FAKE_HOME_DIR,
     ...overrides,
   };
@@ -180,6 +173,7 @@ describe("corvus doctor", () => {
     );
     assert.match(checkById(report, "omp").detail, /omp 1\.4\.0/);
     assert.match(checkById(report, "mem").detail, /agent-memory 0\.1\.0/);
+    assert.match(checkById(report, "duckdb_extensions").detail, /verified via live mem serve/);
     assert.match(checkById(report, "service").detail, /pid 12345/);
     assert.match(checkById(report, "server").detail, /9\/9 checks passed/);
 
@@ -198,7 +192,7 @@ describe("corvus doctor", () => {
 
   it("exits 0 when only warnings are present and prints remediation commands", () => {
     const legacyPath = join(FAKE_EXT_DIR, LEGACY_EXTENSION_DIR_NAME);
-    const { deps } = createFakeDeps(
+    const { deps, calls } = createFakeDeps(
       {},
       {
         statusResult: healthyStatus({ siblingConflict: legacyPath }),
@@ -214,9 +208,6 @@ describe("corvus doctor", () => {
           }
           if (args.includes("smoke")) {
             return { exitCode: 0, stdout: "9/9 checks passed\n", stderr: "" };
-          }
-          if (args.includes("sql")) {
-            return { exitCode: 0, stdout: healthyExtensionsJson(), stderr: "" };
           }
           if (args.includes("spool")) {
             return {
@@ -239,6 +230,7 @@ describe("corvus doctor", () => {
     const cli = createTestCli(deps);
     const res = cli(["doctor"]);
     assert.equal(res.code, 0);
+    assert.ok(!calls.some((c) => c.args.includes("sql")));
     assert.match(res.stdout, /\[WARN\] Background service:/);
     assert.match(res.stdout, /does not support `mem service`/);
     assert.match(
@@ -364,8 +356,30 @@ describe("corvus doctor", () => {
     );
   });
 
-  it("handles unreachable server, stopped service, missing/unloaded duckdb extensions, and modified extension files", () => {
-    // Unreachable server + installed-but-stopped service -> duckdb_extensions warns without querying sql
+  it("forwards --home, --port, and --dir flags in legacy_conflict remediation", () => {
+    const customExtDir = "/tmp/custom-omp-ext";
+    const legacyPath = join(customExtDir, LEGACY_EXTENSION_DIR_NAME);
+    const { deps } = createFakeDeps(
+      {},
+      {
+        statusResult: healthyStatus({
+          target: join(customExtDir, MANAGED_EXTENSION_DIR_NAME),
+          siblingConflict: legacyPath,
+        }),
+      },
+    );
+
+    const report = runDoctor({ dir: customExtDir, home: "/tmp/my-home", port: 9777 }, deps);
+    const legacy = checkById(report, "legacy_conflict");
+    assert.equal(legacy.status, "warn");
+    assert.equal(
+      legacy.remediation,
+      `mem --home /tmp/my-home --port 9777 extension uninstall --dir ${customExtDir}`,
+    );
+  });
+
+  it("handles unreachable server, stopped service, local duckdb extension cache, and modified extension files", () => {
+    // Unreachable server + installed-but-stopped service + missing local cache -> warns with mem init
     const stopped = createFakeDeps(
       {},
       {
@@ -404,14 +418,32 @@ describe("corvus doctor", () => {
     assert.equal(checkById(rStopped, "server").status, "fail");
     assert.equal(checkById(rStopped, "server").remediation, "mem service start");
     assert.equal(checkById(rStopped, "duckdb_extensions").status, "warn");
+    assert.match(checkById(rStopped, "duckdb_extensions").detail, /fts, quack/);
+    assert.equal(checkById(rStopped, "duckdb_extensions").remediation, "mem init");
     assert.ok(!stopped.calls.some((c) => c.args.includes("sql")));
     assert.equal(checkById(rStopped, "corvus_extension").status, "fail");
     assert.match(checkById(rStopped, "corvus_extension").detail, /index\.ts: modified/);
 
-    // Missing quack extension -> fail with mem init
-    const missingExt = createFakeDeps(
+    // Unreachable server + both extensions cached under ~/.duckdb/extensions -> pass
+    const extRoot = join(FAKE_HOME_DIR, ".duckdb", "extensions");
+    const verDir = join(extRoot, "v2.0.0");
+    const platDir = join(verDir, "osx_arm64");
+    const diskCached = createFakeDeps(
       {},
       {
+        existsSet: new Set([
+          join(FAKE_MEM_HOME, "memory.duckdb"),
+          join(FAKE_MEM_HOME, "token"),
+          extRoot,
+        ]),
+        dirEntries: {
+          [extRoot]: [{ name: "v2.0.0", isDirectory: true }],
+          [verDir]: [{ name: "osx_arm64", isDirectory: true }],
+          [platDir]: [
+            { name: "fts.duckdb_extension", isDirectory: false },
+            { name: "quack.duckdb_extension", isDirectory: false },
+          ],
+        },
         commandHandler: (command, args) => {
           if (command === FAKE_OMP_BIN && args[0] === "--version") {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
@@ -427,14 +459,7 @@ describe("corvus doctor", () => {
             };
           }
           if (args.includes("smoke")) {
-            return { exitCode: 0, stdout: "9/9 checks passed\n", stderr: "" };
-          }
-          if (args.includes("sql")) {
-            return {
-              exitCode: 0,
-              stdout: JSON.stringify([{ extension_name: "fts", installed: true, loaded: true }]),
-              stderr: "",
-            };
+            return { exitCode: 1, stdout: "", stderr: "Connection refused" };
           }
           if (args.includes("spool")) {
             return { exitCode: 0, stdout: "spool is empty\n", stderr: "" };
@@ -443,20 +468,34 @@ describe("corvus doctor", () => {
         },
       },
     );
-    const rMissing = runDoctor({}, missingExt.deps);
-    assert.equal(checkById(rMissing, "service").status, "warn");
+    const rCached = runDoctor({}, diskCached.deps);
+    assert.equal(checkById(rCached, "service").status, "warn");
     assert.equal(
-      checkById(rMissing, "service").remediation,
+      checkById(rCached, "service").remediation,
       "mem service install && mem service start",
     );
-    assert.equal(checkById(rMissing, "duckdb_extensions").status, "fail");
-    assert.match(checkById(rMissing, "duckdb_extensions").detail, /quack/);
-    assert.equal(checkById(rMissing, "duckdb_extensions").remediation, "mem init");
+    assert.equal(checkById(rCached, "duckdb_extensions").status, "pass");
+    assert.match(checkById(rCached, "duckdb_extensions").detail, /installed on disk/);
+    assert.ok(!diskCached.calls.some((c) => c.args.includes("sql")));
 
-    // Installed but unloaded fts -> warn with restart
-    const unloaded = createFakeDeps(
+    // Unreachable server + custom DUCKDB_EXTENSION_DIRECTORY with only fts -> warn naming quack
+    const customExtRoot = "/tmp/custom-duckdb-ext";
+    const partialCache = createFakeDeps(
       {},
       {
+        env: { DUCKDB_EXTENSION_DIRECTORY: customExtRoot },
+        existsSet: new Set([
+          join(FAKE_MEM_HOME, "memory.duckdb"),
+          join(FAKE_MEM_HOME, "token"),
+          customExtRoot,
+        ]),
+        dirEntries: {
+          [customExtRoot]: [{ name: "v2.0.0", isDirectory: true }],
+          [join(customExtRoot, "v2.0.0")]: [{ name: "linux_amd64", isDirectory: true }],
+          [join(customExtRoot, "v2.0.0", "linux_amd64")]: [
+            { name: "fts.duckdb_extension", isDirectory: false },
+          ],
+        },
         commandHandler: (command, args) => {
           if (command === FAKE_OMP_BIN && args[0] === "--version") {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
@@ -465,20 +504,14 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
-            return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };
-          }
-          if (args.includes("smoke")) {
-            return { exitCode: 0, stdout: "9/9 checks passed\n", stderr: "" };
-          }
-          if (args.includes("sql")) {
             return {
               exitCode: 0,
-              stdout: JSON.stringify([
-                { extension_name: "fts", installed: true, loaded: false },
-                { extension_name: "quack", installed: true, loaded: true },
-              ]),
+              stdout: healthyServiceJson({ installed: true, running: false }),
               stderr: "",
             };
+          }
+          if (args.includes("smoke")) {
+            return { exitCode: 1, stdout: "", stderr: "Connection refused" };
           }
           if (args.includes("spool")) {
             return { exitCode: 0, stdout: "spool is empty\n", stderr: "" };
@@ -487,10 +520,48 @@ describe("corvus doctor", () => {
         },
       },
     );
-    const rUnloaded = runDoctor({}, unloaded.deps);
-    assert.equal(checkById(rUnloaded, "duckdb_extensions").status, "warn");
-    assert.match(checkById(rUnloaded, "duckdb_extensions").detail, /fts/);
-    assert.equal(checkById(rUnloaded, "duckdb_extensions").remediation, "mem service restart");
+    const rPartial = runDoctor({}, partialCache.deps);
+    assert.equal(checkById(rPartial, "duckdb_extensions").status, "warn");
+    assert.match(checkById(rPartial, "duckdb_extensions").detail, /quack/);
+    assert.ok(!checkById(rPartial, "duckdb_extensions").detail.includes("fts, quack"));
+    assert.equal(checkById(rPartial, "duckdb_extensions").remediation, "mem init");
+
+    // Live server passes duckdb_extensions even when local cache directory is empty (and never calls sql)
+    const liveNoCache = createFakeDeps();
+    const rLive = runDoctor({}, liveNoCache.deps);
+    assert.equal(checkById(rLive, "duckdb_extensions").status, "pass");
+    assert.equal(
+      checkById(rLive, "duckdb_extensions").detail,
+      "fts and quack loaded (verified via live mem serve)",
+    );
+    assert.ok(!liveNoCache.calls.some((c) => c.args.includes("sql")));
+
+    // Live server + both extensions cached on disk mentions both sources
+    const liveWithCache = createFakeDeps(
+      {},
+      {
+        existsSet: new Set([
+          join(FAKE_MEM_HOME, "memory.duckdb"),
+          join(FAKE_MEM_HOME, "token"),
+          extRoot,
+        ]),
+        dirEntries: {
+          [extRoot]: [{ name: "v2.0.0", isDirectory: true }],
+          [verDir]: [{ name: "osx_arm64", isDirectory: true }],
+          [platDir]: [
+            { name: "fts.duckdb_extension", isDirectory: false },
+            { name: "quack.duckdb_extension", isDirectory: false },
+          ],
+        },
+      },
+    );
+    const rLiveCache = runDoctor({}, liveWithCache.deps);
+    assert.equal(checkById(rLiveCache, "duckdb_extensions").status, "pass");
+    assert.equal(
+      checkById(rLiveCache, "duckdb_extensions").detail,
+      "fts and quack loaded (verified via live mem serve and local cache)",
+    );
+    assert.ok(!liveWithCache.calls.some((c) => c.args.includes("sql")));
   });
 
   it("handles spool pending-only and rejected-only remediation and rejects unsupported CLI flags", () => {
@@ -509,9 +580,6 @@ describe("corvus doctor", () => {
           }
           if (args.includes("smoke")) {
             return { exitCode: 0, stdout: "9/9 checks passed\n", stderr: "" };
-          }
-          if (args.includes("sql")) {
-            return { exitCode: 0, stdout: healthyExtensionsJson(), stderr: "" };
           }
           return {
             exitCode: 0,
@@ -545,9 +613,6 @@ describe("corvus doctor", () => {
           }
           if (args.includes("smoke")) {
             return { exitCode: 0, stdout: "9/9 checks passed\n", stderr: "" };
-          }
-          if (args.includes("sql")) {
-            return { exitCode: 0, stdout: healthyExtensionsJson(), stderr: "" };
           }
           return {
             exitCode: 0,
