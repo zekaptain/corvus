@@ -22,6 +22,9 @@ export const EXTENSION_SOURCE_FILES = [
   "tools.ts",
   "session-start.ts",
   "overlay.ts",
+  "graph-raster.ts",
+  "graph-layout.ts",
+  "graph-overlay.ts",
   "commands.ts",
 ] as const;
 export const CONFIG_FILE_NAME = "config.json";

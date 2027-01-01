@@ -1,0 +1,466 @@
+import { describe, it } from "bun:test";
+import { strict as assert } from "node:assert";
+import type { BridgeCallResult, BridgePort, BridgeSessionRef } from "../src/extension/bridge.ts";
+import {
+  createGraphView,
+  formatGraphDocumentText,
+  openGraphOverlay,
+  resolveGraphDocument,
+} from "../src/extension/graph-overlay.ts";
+import { stripAnsi, visibleWidth } from "../src/extension/graph-raster.ts";
+import type { OmpContext, OmpSessionManager } from "../src/extension/omp.ts";
+
+class StubSessionManager implements OmpSessionManager {
+  constructor(private readonly id: string) {}
+  getSessionId(): string {
+    return this.id;
+  }
+}
+
+interface RecordedCall {
+  op: string;
+  session: BridgeSessionRef;
+  args: Record<string, unknown>;
+}
+
+function makeFakeBridge(
+  handler: (op: string, args: Record<string, unknown>) => BridgeCallResult<Record<string, unknown>>,
+): { bridge: BridgePort; calls: RecordedCall[] } {
+  const calls: RecordedCall[] = [];
+  const bridge: BridgePort = {
+    async call<T = Record<string, unknown>>(
+      op: string,
+      session: BridgeSessionRef,
+      args: Record<string, unknown> = {},
+    ): Promise<BridgeCallResult<T>> {
+      calls.push({ op, session, args });
+      return handler(op, args) as BridgeCallResult<T>;
+    },
+    statusSnapshot() {
+      return {
+        running: true,
+        pid: 1234,
+        pendingRequests: 0,
+        totalCalls: calls.length,
+        failedCalls: 0,
+        closed: false,
+        lastError: null,
+        healthy: true,
+      };
+    },
+    disconnectIdle() {},
+    close() {},
+  };
+  return { bridge, calls };
+}
+
+function sampleAtlasPayload(allScopes = false): Record<string, unknown> {
+  const clusters = [
+    {
+      scope: "corvus",
+      kind: "project",
+      detected: false,
+      memory_count: 3,
+      relation_count: 2,
+      entity_count: 3,
+    },
+    {
+      scope: "stack:typescript",
+      kind: "stack",
+      detected: true,
+      memory_count: 1,
+      relation_count: 0,
+      entity_count: 0,
+    },
+    {
+      scope: "global",
+      kind: "global",
+      detected: false,
+      memory_count: 1,
+      relation_count: 0,
+      entity_count: 0,
+    },
+  ];
+  const memories = [
+    {
+      memory_id: "00000000-0000-0000-0000-000000000001",
+      type: "fact",
+      key: "corvus|queries|mem-bridge",
+      content: "corvus queries mem-bridge",
+      scope: "corvus",
+      confidence: 0.9,
+      importance: 0.9,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:00:00Z",
+      is_relation: true,
+    },
+    {
+      memory_id: "00000000-0000-0000-0000-000000000002",
+      type: "fact",
+      key: "mem-bridge|uses|duckdb",
+      content: "mem-bridge uses DuckDB",
+      scope: "corvus",
+      confidence: 0.85,
+      importance: 0.85,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:01:00Z",
+      is_relation: true,
+    },
+    {
+      memory_id: "00000000-0000-0000-0000-000000000003",
+      type: "decision",
+      key: "zero-deps",
+      content: "Zero runtime npm dependencies in corvus",
+      scope: "corvus",
+      confidence: 0.95,
+      importance: 0.95,
+      trust_level: "user",
+      created_at: "2026-12-01T00:02:00Z",
+      is_relation: false,
+    },
+    {
+      memory_id: "00000000-0000-0000-0000-000000000004",
+      type: "procedure",
+      key: null,
+      content: "Run bun run ci before push",
+      scope: "stack:typescript",
+      confidence: 0.8,
+      importance: 0.8,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:03:00Z",
+      is_relation: false,
+    },
+    {
+      memory_id: "00000000-0000-0000-0000-000000000005",
+      type: "preference",
+      key: null,
+      content: "Keep diffs small",
+      scope: "global",
+      confidence: 0.9,
+      importance: 0.7,
+      trust_level: "user",
+      created_at: "2026-12-01T00:04:00Z",
+      is_relation: false,
+    },
+  ];
+  const relations = [
+    {
+      memory_id: "00000000-0000-0000-0000-000000000001",
+      subject: "corvus",
+      subject_norm: "corvus",
+      subject_type: "SERVICE",
+      predicate: "queries",
+      object: "mem-bridge",
+      object_norm: "mem-bridge",
+      object_type: "COMPONENT",
+      aliases: [],
+      triple: "(corvus) --[queries]--> (mem-bridge)",
+      content: "corvus queries mem-bridge",
+      scope: "corvus",
+      confidence: 0.9,
+      importance: 0.9,
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      memory_id: "00000000-0000-0000-0000-000000000002",
+      subject: "mem-bridge",
+      subject_norm: "mem-bridge",
+      subject_type: "COMPONENT",
+      predicate: "uses",
+      object: "DuckDB",
+      object_norm: "duckdb",
+      object_type: "DB",
+      aliases: [],
+      triple: "(mem-bridge) --[uses]--> (DuckDB)",
+      content: "mem-bridge uses DuckDB",
+      scope: "corvus",
+      confidence: 0.85,
+      importance: 0.85,
+      created_at: "2026-12-01T00:01:00Z",
+    },
+  ];
+
+  if (allScopes) {
+    clusters.push({
+      scope: "other-repo",
+      kind: "other",
+      detected: false,
+      memory_count: 1,
+      relation_count: 0,
+      entity_count: 0,
+    });
+    memories.push({
+      memory_id: "00000000-0000-0000-0000-000000000006",
+      type: "fact",
+      key: null,
+      content: "Other repo note",
+      scope: "other-repo",
+      confidence: 0.8,
+      importance: 0.6,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:05:00Z",
+      is_relation: false,
+    });
+  }
+
+  return {
+    degraded: false,
+    retrieval_id: "ret-atlas-1",
+    request_event_id: "ev-atlas-1",
+    strategy: "memory_atlas_v1",
+    project: "corvus",
+    scopes: allScopes ? ["*"] : ["global", "corvus", "stack:*"],
+    detected_stacks: ["stack:typescript"],
+    clusters,
+    memories,
+    relations,
+    total_memories: memories.length,
+    total_relations: relations.length,
+    limit: 250,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 5));
+}
+
+describe("graph-overlay interactive state machine and headless fallback", () => {
+  it("navigates Galaxy -> Cluster -> NodeCard, toggles g/a/Space, filters with /, and cleans up timer on dispose", async () => {
+    const { bridge, calls } = makeFakeBridge((_op, args) => ({
+      ok: true,
+      result: sampleAtlasPayload(Array.isArray(args.scopes) && args.scopes.includes("*")),
+    }));
+
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      sessionManager: new StubSessionManager("sid-graph-1"),
+    };
+
+    let renderCount = 0;
+    let doneCalled = false;
+    let fakeNow = 10_000;
+    const controller = createGraphView(
+      ctx,
+      bridge,
+      {
+        requestRender: () => {
+          renderCount += 1;
+        },
+        size: () => ({ rows: 28, columns: 96 }),
+      },
+      { depth: "truecolor", dark: true },
+      () => {
+        doneCalled = true;
+      },
+      { now: () => fakeNow },
+    );
+
+    await flushMicrotasks();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].op, "memory_atlas");
+    assert.equal(controller.getState().loading, false);
+    assert.equal(controller.getState().mode, "galaxy");
+    assert.equal(controller.getState().timerActive, true);
+
+    // Render galaxy frame and verify strict width clamping across every line.
+    const galaxyLines = controller.view.render(90);
+    assert.equal(galaxyLines.length, 28);
+    for (const line of galaxyLines) {
+      assert.equal(visibleWidth(line), 90);
+    }
+
+    // Circle right then left around galaxy ring.
+    controller.view.handleInput?.("\x1b[C");
+    assert.equal(controller.getState().selectedClusterIndex, 1);
+    controller.view.handleInput?.("\x1b[D");
+    assert.equal(controller.getState().selectedClusterIndex, 0);
+
+    // Enter dives into ClusterSystem.
+    controller.view.handleInput?.("\r");
+    assert.equal(controller.getState().mode, "cluster");
+    const clusterLines = controller.view.render(90);
+    assert.equal(clusterLines.length, 28);
+    for (const line of clusterLines) {
+      assert.equal(visibleWidth(line), 90);
+    }
+
+    // Tab jumps along connected relation edge.
+    const beforeTab = controller.getState().selectedBodyIndex;
+    controller.view.handleInput?.("\t");
+    assert.notEqual(controller.getState().selectedBodyIndex, beforeTab);
+
+    // Enter opens NodeCard; up/down scrolls; Esc closes card back to cluster.
+    controller.view.handleInput?.("\r");
+    assert.equal(controller.getState().mode, "card");
+    const cardLines = controller.view.render(90);
+    assert.equal(cardLines.length, 28);
+    for (const line of cardLines) {
+      assert.equal(visibleWidth(line), 90);
+    }
+    controller.view.handleInput?.("\x1b[B");
+    controller.view.handleInput?.("\x1b");
+    assert.equal(controller.getState().mode, "cluster");
+
+    // Backspace swoops back to GalaxyRing.
+    controller.view.handleInput?.("\x7f");
+    assert.equal(controller.getState().mode, "galaxy");
+
+    // `g` toggles relations-only.
+    controller.view.handleInput?.("g");
+    assert.equal(controller.getState().relationsOnly, true);
+    controller.view.handleInput?.("g");
+    assert.equal(controller.getState().relationsOnly, false);
+
+    // `a` toggles all scopes (`*`) and triggers bridge reload.
+    controller.view.handleInput?.("a");
+    await flushMicrotasks();
+    assert.equal(controller.getState().allScopes, true);
+    assert.deepEqual(calls[calls.length - 1].args.scopes, ["*"]);
+
+    // `/` enters filter mode, typing filters, Enter jumps to matching cluster.
+    controller.view.handleInput?.("/");
+    assert.equal(controller.getState().filterEditing, true);
+    for (const ch of "other-repo") {
+      controller.view.handleInput?.(ch);
+    }
+    assert.equal(controller.getState().filterQuery, "other-repo");
+    controller.view.handleInput?.("\r");
+    assert.equal(controller.getState().filterEditing, false);
+    assert.equal(controller.getState().mode, "cluster");
+
+    // Space pauses motion; once transition elapses, timer turns off.
+    fakeNow += 2_000;
+    controller.view.handleInput?.(" ");
+    assert.equal(controller.getState().paused, true);
+    assert.equal(controller.getState().timerActive, false);
+
+    // `q` closes overlay and stops timer cleanly.
+    controller.view.handleInput?.("q");
+    assert.equal(doneCalled, true);
+    assert.equal(controller.getState().timerActive, false);
+    assert.ok(renderCount > 0);
+    assert.ok(
+      calls.every((c) => c.op === "memory_atlas"),
+      "graph overlay must remain strictly read-only",
+    );
+  });
+
+  it("handles degraded/unreachable ledger cleanly in both overlay and headless fallback", async () => {
+    const { bridge } = makeFakeBridge(() => ({
+      ok: true,
+      result: {
+        degraded: true,
+        reason: "Quack server refused connection",
+        clusters: [],
+        memories: [],
+        relations: [],
+      },
+    }));
+
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: false,
+      sessionManager: new StubSessionManager("sid-graph-down"),
+    };
+
+    const doc = await resolveGraphDocument(ctx, bridge);
+    assert.equal(doc.tone, "warning");
+    assert.equal(doc.subtitle, "Ledger unreachable");
+    const text = formatGraphDocumentText(doc);
+    assert.match(text, /Quack server refused connection/);
+
+    // Also check interactive view renders degraded message and disposes cleanly.
+    const ctrl = createGraphView(
+      ctx,
+      bridge,
+      { requestRender: () => {}, size: () => ({ rows: 20, columns: 70 }) },
+      { depth: "plain" },
+      () => {},
+    );
+    await flushMicrotasks();
+    assert.ok(ctrl.getState().errorMessage?.includes("Quack server refused connection"));
+    const rendered = ctrl.view.render(70).map(stripAnsi).join("\n");
+    assert.match(rendered, /Memory Graph Unavailable/);
+    ctrl.view.dispose?.();
+    assert.equal(ctrl.getState().timerActive, false);
+  });
+
+  it("returns false for headless/subagent contexts and formats populated headless graph text", async () => {
+    const { bridge } = makeFakeBridge(() => ({
+      ok: true,
+      result: sampleAtlasPayload(false),
+    }));
+
+    const headlessCtx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: false,
+      sessionManager: new StubSessionManager("sid-headless"),
+    };
+    assert.equal(await openGraphOverlay(headlessCtx, bridge), false);
+
+    const subagentCtx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      agent: { kind: "sub", depth: 1 },
+      sessionManager: new StubSessionManager("sid-sub"),
+      ui: {
+        custom: async () => undefined,
+      },
+    };
+    assert.equal(await openGraphOverlay(subagentCtx, bridge), false);
+
+    const doc = await resolveGraphDocument(headlessCtx, bridge, { initialTarget: "corvus" });
+    assert.equal(doc.tone, "info");
+    const formatted = formatGraphDocumentText(doc);
+    assert.match(formatted, /Clusters:/);
+    assert.match(formatted, /corvus \[project\]/);
+    assert.match(formatted, /\(corvus\) --\[queries\]--> \(mem-bridge\)/);
+    assert.match(formatted, /Zero runtime npm dependencies/);
+  });
+
+  it("mounts via ctx.ui.custom with { overlay: true, fullscreen: true } and guards re-entrancy", async () => {
+    const { bridge } = makeFakeBridge(() => ({
+      ok: true,
+      result: sampleAtlasPayload(false),
+    }));
+
+    let mountedOptions: unknown;
+    let releaseOverlay: (() => void) | undefined;
+    let customCalls = 0;
+
+    const uiCtx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      sessionManager: new StubSessionManager("sid-ui-mount"),
+      ui: {
+        custom: (factory, opts) => {
+          customCalls += 1;
+          mountedOptions = opts;
+          return new Promise<undefined>((resolve) => {
+            const view = factory(
+              { requestRender: () => {}, size: () => ({ rows: 24, columns: 80 }) },
+              { depth: "plain" },
+              undefined,
+              () => resolve(undefined),
+            );
+            releaseOverlay = () => {
+              view.handleInput?.("q");
+            };
+          }) as Promise<never>;
+        },
+      },
+    };
+
+    const first = openGraphOverlay(uiCtx, bridge);
+    const second = await openGraphOverlay(uiCtx, bridge);
+    assert.equal(second, true);
+    assert.equal(customCalls, 1, "re-entrant call must not open a second overlay");
+    assert.deepEqual(mountedOptions, { overlay: true, fullscreen: true });
+
+    releaseOverlay?.();
+    assert.equal(await first, true);
+  });
+});

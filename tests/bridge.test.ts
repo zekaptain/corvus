@@ -519,4 +519,51 @@ console.log(JSON.stringify({ ok: res.ok, closedEarly }));
       // Child may already be gone.
     }
   });
+
+  it("forwards memory_atlas op and scopes payload cleanly over NDJSON", async () => {
+    const fakeMem = writeFakeBridgeScript(
+      tempDir,
+      `let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let idx = buf.indexOf("\\n");
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (line) {
+      const req = JSON.parse(line);
+      process.stdout.write(JSON.stringify({
+        id: req.id,
+        ok: true,
+        result: {
+          degraded: false,
+          strategy: "memory_atlas_v1",
+          echo_op: req.op,
+          echo_scopes: req.args.scopes ?? null,
+          clusters: [],
+          memories: [],
+          relations: [],
+        },
+      }) + "\\n");
+    }
+    idx = buf.indexOf("\\n");
+  }
+});
+`,
+    );
+
+    const client = new BridgeClient({ mem: fakeMem }, () => {});
+    const res = await client.call(
+      "memory_atlas",
+      { harnessSessionId: "sid-atlas-wire", project: "corvus" },
+      { scopes: ["*"], limit: 100 },
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.result.echo_op, "memory_atlas");
+      assert.deepEqual(res.result.echo_scopes, ["*"]);
+    }
+    client.close();
+  });
 });

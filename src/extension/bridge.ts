@@ -33,6 +33,7 @@ export type BridgeOp =
   | "prompt_context"
   | "memory_inspect"
   | "memory_write"
+  | "memory_atlas"
   | "extract_turn"
   | "checkpoint_compact";
 

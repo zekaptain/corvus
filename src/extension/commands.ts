@@ -12,6 +12,12 @@
 import type { AutoCaptureController, AutoCaptureStatusSnapshot } from "./auto-capture.ts";
 import type { BridgePort, BridgeStatusSnapshot } from "./bridge.ts";
 import {
+  CORVUS_GRAPH_SHORTCUT_LABEL,
+  formatGraphDocumentText,
+  openGraphOverlay,
+  resolveGraphDocument,
+} from "./graph-overlay.ts";
+import {
   type OmpCommandCompletion,
   type OmpCommandDefinition,
   type OmpCommandRegistrar,
@@ -68,6 +74,14 @@ const COMMAND_COMPLETIONS: OmpCommandCompletion[] = [
   { value: "capture status", label: "capture status — Show background auto-capture status" },
   { value: "capture on", label: "capture on — Enable background auto-capture for this session" },
   { value: "capture off", label: "capture off — Disable background auto-capture for this session" },
+  {
+    value: "graph",
+    label: `graph [scope|entity] — Explore 3D memory graph (${CORVUS_GRAPH_SHORTCUT_LABEL})`,
+  },
+  {
+    value: "graph all",
+    label: "graph all — Explore 3D memory graph across all scopes (*)",
+  },
   { value: "help", label: "help — Show /corvus command usage" },
 ];
 
@@ -92,6 +106,7 @@ export function formatCorvusUsage(): string {
     "  /corvus capture status   Show background auto-capture state",
     "  /corvus capture on       Enable background auto-capture for this session only",
     "  /corvus capture off      Disable background auto-capture for this session only",
+    `  /corvus graph [scope|entity]  Explore 3D memory graph (${CORVUS_GRAPH_SHORTCUT_LABEL}; pass 'all' for all scopes)`,
     "  /corvus help             Show this help message",
     "",
     "Note: Memory approval is terminal-only via `mem review`.",
@@ -394,6 +409,23 @@ export function buildCorvusCommand(
       if (sub === "help" && tokens.length === 1) {
         const usage = formatCorvusUsage();
         return emitOutput(host, pi, ctx, usage, "corvus: usage printed", "info");
+      }
+
+      if (sub === "graph") {
+        const initialTarget = tokens.length > 1 ? tokens.slice(1).join(" ") : undefined;
+        const opened = await openGraphOverlay(ctx, options.bridge, {
+          disabledReason: options.disabledReason,
+          initialTarget,
+        });
+        if (opened) {
+          return { content: "" };
+        }
+        const doc = await resolveGraphDocument(ctx, options.bridge, {
+          disabledReason: options.disabledReason,
+          initialTarget,
+        });
+        const text = formatGraphDocumentText(doc);
+        return emitOutput(host, pi, ctx, text, `${doc.title}: ${doc.subtitle}`, doc.tone);
       }
 
       if (sub === "inject") {

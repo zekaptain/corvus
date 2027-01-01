@@ -1,0 +1,987 @@
+/**
+ * Galaxy & Solar-System 3D layout, color palette, filtering, and cubic ease-out camera rig
+ * for Corvus's 3D Memory Graph.
+ */
+
+import { type Camera3D, type Rgb, type Vec3, clamp, lerp, parseHexRgb } from "./graph-raster.ts";
+import type { OmpTheme } from "./omp.ts";
+
+export type ClusterKind = "project" | "stack" | "global" | "other";
+
+export interface AtlasCluster {
+  scope: string;
+  kind: ClusterKind;
+  detected: boolean;
+  memory_count: number;
+  relation_count: number;
+  entity_count: number;
+}
+
+export interface AtlasMemory {
+  memory_id: string;
+  type: string;
+  key: string | null;
+  content: string;
+  scope: string;
+  confidence: number;
+  importance: number;
+  trust_level: string;
+  created_at: string | null;
+  is_relation: boolean;
+}
+
+export interface AtlasRelation {
+  memory_id: string;
+  subject: string;
+  subject_norm: string;
+  subject_type: string | null;
+  predicate: string;
+  object: string;
+  object_norm: string;
+  object_type: string | null;
+  aliases: string[];
+  triple: string;
+  content: string;
+  scope: string;
+  confidence: number;
+  importance: number;
+  created_at: string | null;
+}
+
+export interface MemoryAtlasResult {
+  degraded: boolean;
+  reason?: string;
+  retrieval_id: string | null;
+  request_event_id: string | null;
+  strategy: string;
+  project: string | null;
+  scopes: string[];
+  detected_stacks: string[];
+  clusters: AtlasCluster[];
+  memories: AtlasMemory[];
+  relations: AtlasRelation[];
+  total_memories: number;
+  total_relations: number;
+  limit: number;
+}
+
+export interface GraphPalette {
+  bg: Rgb;
+  project: Rgb;
+  detectedStack: Rgb;
+  global: Rgb;
+  inactiveStack: Rgb;
+  other: Rgb;
+  entity: Rgb;
+  edge: Rgb;
+  edgeHighlight: Rgb;
+  ring: Rgb;
+  cardBase: Rgb;
+  cardBorder: Rgb;
+  cardText: Rgb;
+  cardMuted: Rgb;
+  memoryTypes: Record<string, Rgb>;
+}
+
+export interface GalaxyClusterNode {
+  index: number;
+  cluster: AtlasCluster;
+  angle: number;
+  position: Vec3;
+  radius: number;
+  rgb: Rgb;
+  glow: number;
+  matchCount: number;
+  visibleCount: number;
+  satellites: Array<{ orbitRadius: number; phase: number; speed: number; tilt: number; rgb: Rgb }>;
+}
+
+export interface GalaxyScene {
+  ringRadius: number;
+  clusters: GalaxyClusterNode[];
+  totalMatches: number;
+}
+
+export type OrbitBodyKind = "entity" | "memory";
+
+export interface OrbitBody {
+  id: string;
+  kind: OrbitBodyKind;
+  label: string;
+  subtitle: string;
+  scope: string;
+  orbitRing: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  basePosition: Vec3;
+  radius: number;
+  rgb: Rgb;
+  glow: number;
+  importance: number;
+  mentionCount: number;
+  matched: boolean;
+  entityNorm?: string;
+  entityType?: string | null;
+  aliases?: string[];
+  relations?: AtlasRelation[];
+  memory?: AtlasMemory;
+}
+
+export interface ClusterEdge {
+  relation: AtlasRelation;
+  sourceId: string;
+  targetId: string;
+  rgb: Rgb;
+  lift: number;
+}
+
+export interface ClusterSystemScene {
+  cluster: AtlasCluster;
+  coreRadius: number;
+  coreRgb: Rgb;
+  coreGlow: number;
+  ringRadii: number[];
+  bodies: OrbitBody[];
+  edges: ClusterEdge[];
+  hiddenBodyCount: number;
+  totalEntities: number;
+  totalMemories: number;
+  totalRelations: number;
+}
+
+export interface GraphFilterOptions {
+  relationsOnly: boolean;
+  filterQuery: string;
+}
+
+export interface CameraTransition {
+  from: Camera3D;
+  to: Camera3D;
+  startMs: number;
+  durationMs: number;
+}
+
+export const MAX_ORBITING_BODIES = 36;
+export const TRANSITION_CLUSTER_MS = 320;
+export const TRANSITION_DIVE_MS = 480;
+export const TRANSITION_FOCUS_MS = 260;
+
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+export function easeOutCubic(t: number): number {
+  const u = 1 - clamp(t, 0, 1);
+  return 1 - u * u * u;
+}
+
+export function shortestAngleDelta(from: number, to: number): number {
+  return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+}
+
+export function interpolateCamera(from: Camera3D, to: Camera3D, t: number): Camera3D {
+  const k = easeOutCubic(t);
+  return {
+    yaw: from.yaw + shortestAngleDelta(from.yaw, to.yaw) * k,
+    pitch: lerp(from.pitch, to.pitch, k),
+    zoom: lerp(from.zoom, to.zoom, k),
+    distance: lerp(from.distance, to.distance, k),
+    target: [
+      lerp(from.target[0], to.target[0], k),
+      lerp(from.target[1], to.target[1], k),
+      lerp(from.target[2], to.target[2], k),
+    ],
+  };
+}
+
+export function applyIdleSway(camera: Camera3D, timeSec: number, enabled: boolean): Camera3D {
+  if (!enabled) {
+    return camera;
+  }
+  // Non-harmonic sinusoidal idle sway modeled on booldeck's ambient motion.
+  const swayYaw = Math.sin(timeSec * 0.67) * 0.052 + Math.sin(timeSec * 0.31 + 0.7) * 0.028;
+  const swayPitch = Math.sin(timeSec * 0.53 + 1.1) * 0.028 + Math.sin(timeSec * 0.23) * 0.014;
+  return {
+    ...camera,
+    yaw: camera.yaw + swayYaw,
+    pitch: clamp(camera.pitch + swayPitch, -0.85, 0.85),
+  };
+}
+
+export function buildPalette(theme: OmpTheme | undefined): GraphPalette {
+  const dark = theme?.dark !== false;
+  const tryHex = (name: string, fallback: Rgb): Rgb => {
+    if (typeof theme?.hex === "function") {
+      try {
+        return parseHexRgb(theme.hex(name), fallback);
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  };
+
+  if (!dark) {
+    return {
+      bg: [244, 245, 250],
+      project: tryHex("success", [18, 138, 72]),
+      detectedStack: tryHex("accent", [14, 130, 146]),
+      global: tryHex("warning", [176, 122, 16]),
+      inactiveStack: [108, 118, 142],
+      other: [118, 76, 178],
+      entity: [18, 128, 164],
+      edge: [120, 138, 164],
+      edgeHighlight: [14, 140, 86],
+      ring: [164, 172, 190],
+      cardBase: [232, 236, 244],
+      cardBorder: [84, 102, 128],
+      cardText: [24, 30, 44],
+      cardMuted: [92, 104, 124],
+      memoryTypes: {
+        decision: [182, 118, 18],
+        procedure: [22, 132, 74],
+        preference: [176, 54, 104],
+        fact: [28, 108, 184],
+        observation: [118, 78, 186],
+        profile: [178, 92, 40],
+      },
+    };
+  }
+
+  return {
+    bg: [10, 14, 24],
+    project: tryHex("success", [84, 244, 142]),
+    detectedStack: tryHex("accent", [76, 224, 214]),
+    global: tryHex("warning", [248, 200, 84]),
+    inactiveStack: [116, 136, 178],
+    other: [176, 136, 246],
+    entity: [138, 246, 232],
+    edge: [96, 138, 168],
+    edgeHighlight: [110, 250, 172],
+    ring: [74, 96, 126],
+    cardBase: [20, 28, 44],
+    cardBorder: [96, 146, 186],
+    cardText: [234, 242, 252],
+    cardMuted: [146, 166, 194],
+    memoryTypes: {
+      decision: [248, 194, 84],
+      procedure: [88, 230, 152],
+      preference: [244, 134, 168],
+      fact: [112, 194, 252],
+      observation: [188, 156, 252],
+      profile: [252, 166, 110],
+    },
+  };
+}
+
+export function clusterColor(cluster: AtlasCluster, palette: GraphPalette): Rgb {
+  if (cluster.kind === "project") {
+    return palette.project;
+  }
+  if (cluster.kind === "stack") {
+    return cluster.detected ? palette.detectedStack : palette.inactiveStack;
+  }
+  if (cluster.kind === "global") {
+    return palette.global;
+  }
+  return palette.other;
+}
+
+export function memoryTypeColor(type: string, palette: GraphPalette): Rgb {
+  return palette.memoryTypes[type.toLowerCase()] ?? palette.memoryTypes.fact;
+}
+
+export function sortClustersCanonically(
+  clusters: AtlasCluster[],
+  project: string | null,
+  detectedStacks: readonly string[],
+): AtlasCluster[] {
+  const detectedSet = new Set(detectedStacks);
+  const tier = (c: AtlasCluster): number => {
+    if (c.kind === "project" || (project !== null && c.scope === project)) {
+      return 0;
+    }
+    if (c.detected || detectedSet.has(c.scope)) {
+      return 1;
+    }
+    if (c.kind === "global" || c.scope === "global") {
+      return 2;
+    }
+    if (c.kind === "stack" || c.scope.startsWith("stack:")) {
+      return 3;
+    }
+    return 4;
+  };
+  return [...clusters].sort((a, b) => {
+    const ta = tier(a);
+    const tb = tier(b);
+    if (ta !== tb) {
+      return ta - tb;
+    }
+    return a.scope.localeCompare(b.scope);
+  });
+}
+
+function normalizeNeedle(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+export function relationMatchesQuery(rel: AtlasRelation, needle: string): boolean {
+  if (!needle) {
+    return true;
+  }
+  return (
+    rel.scope.toLowerCase().includes(needle) ||
+    rel.subject.toLowerCase().includes(needle) ||
+    rel.subject_norm.toLowerCase().includes(needle) ||
+    rel.object.toLowerCase().includes(needle) ||
+    rel.object_norm.toLowerCase().includes(needle) ||
+    rel.predicate.toLowerCase().includes(needle) ||
+    rel.content.toLowerCase().includes(needle) ||
+    rel.aliases.some((alias) => alias.toLowerCase().includes(needle))
+  );
+}
+
+export function memoryMatchesQuery(mem: AtlasMemory, needle: string): boolean {
+  if (!needle) {
+    return true;
+  }
+  return (
+    mem.scope.toLowerCase().includes(needle) ||
+    mem.type.toLowerCase().includes(needle) ||
+    (mem.key ?? "").toLowerCase().includes(needle) ||
+    mem.content.toLowerCase().includes(needle)
+  );
+}
+
+export function buildGalaxyScene(
+  atlas: MemoryAtlasResult,
+  filter: GraphFilterOptions,
+  palette: GraphPalette,
+): GalaxyScene {
+  const needle = normalizeNeedle(filter.filterQuery);
+  const sorted = sortClustersCanonically(atlas.clusters, atlas.project, atlas.detected_stacks);
+
+  const relsByScope = new Map<string, AtlasRelation[]>();
+  for (const rel of atlas.relations) {
+    const arr = relsByScope.get(rel.scope) ?? [];
+    arr.push(rel);
+    relsByScope.set(rel.scope, arr);
+  }
+  const memsByScope = new Map<string, AtlasMemory[]>();
+  for (const mem of atlas.memories) {
+    const arr = memsByScope.get(mem.scope) ?? [];
+    arr.push(mem);
+    memsByScope.set(mem.scope, arr);
+  }
+
+  const count = sorted.length;
+  const ringRadius = count <= 1 ? 0 : clamp(2.15 + count * 0.36, 2.35, 5.2);
+  let totalMatches = 0;
+
+  const nodes: GalaxyClusterNode[] = sorted.map((cluster, index) => {
+    const angle = count <= 1 ? 0 : (index / count) * Math.PI * 2;
+    const x = Math.sin(angle) * ringRadius;
+    const y = count <= 1 ? 0 : Math.sin(angle * 2) * 0.12;
+    const z = Math.cos(angle) * ringRadius;
+
+    const scopeRels = relsByScope.get(cluster.scope) ?? [];
+    const scopeMems = (memsByScope.get(cluster.scope) ?? []).filter(
+      (m) => !filter.relationsOnly || m.is_relation,
+    );
+
+    let matchCount = 0;
+    if (needle) {
+      const scopeHit = cluster.scope.toLowerCase().includes(needle);
+      if (scopeHit) {
+        matchCount = Math.max(1, scopeMems.length + scopeRels.length);
+      } else {
+        for (const rel of scopeRels) {
+          if (relationMatchesQuery(rel, needle)) {
+            matchCount += 1;
+          }
+        }
+        if (!filter.relationsOnly) {
+          for (const mem of scopeMems) {
+            if (!mem.is_relation && memoryMatchesQuery(mem, needle)) {
+              matchCount += 1;
+            }
+          }
+        }
+      }
+      totalMatches += matchCount;
+    }
+
+    const visibleCount = filter.relationsOnly ? scopeRels.length : scopeMems.length;
+    const mass = Math.log2(2 + visibleCount + cluster.entity_count);
+    const radius = clamp(0.28 + mass * 0.08, 0.28, 0.62);
+    const baseRgb = clusterColor(cluster, palette);
+    const glowBase =
+      cluster.kind === "project"
+        ? 1.05
+        : cluster.detected
+          ? 0.85
+          : cluster.kind === "global"
+            ? 0.72
+            : 0.35;
+    const glow = needle && matchCount === 0 ? glowBase * 0.22 : glowBase;
+
+    const satCount = clamp(Math.min(6, Math.ceil(visibleCount / 2)), 0, 6);
+    const satellites: GalaxyClusterNode["satellites"] = [];
+    for (let s = 0; s < satCount; s += 1) {
+      const isRelSat = s < Math.min(3, scopeRels.length);
+      satellites.push({
+        orbitRadius: radius + 0.28 + (s % 3) * 0.16,
+        phase: s * GOLDEN_ANGLE + index * 0.7,
+        speed: (s % 2 === 0 ? 1 : -1) * (0.45 + (s % 3) * 0.18),
+        tilt: ((s % 3) - 1) * 0.32,
+        rgb: isRelSat ? palette.entity : baseRgb,
+      });
+    }
+
+    return {
+      index,
+      cluster,
+      angle,
+      position: [x, y, z],
+      radius,
+      rgb: baseRgb,
+      glow,
+      matchCount,
+      visibleCount,
+      satellites,
+    };
+  });
+
+  return {
+    ringRadius,
+    clusters: nodes,
+    totalMatches,
+  };
+}
+
+interface EntityAccumulator {
+  norm: string;
+  label: string;
+  entityType: string | null;
+  aliases: Set<string>;
+  relations: AtlasRelation[];
+  neighbors: Set<string>;
+  mentionCount: number;
+  maxImportance: number;
+}
+
+export function buildClusterSystem(
+  atlas: MemoryAtlasResult,
+  cluster: AtlasCluster,
+  filter: GraphFilterOptions,
+  palette: GraphPalette,
+): ClusterSystemScene {
+  const needle = normalizeNeedle(filter.filterQuery);
+  const scopeRels = atlas.relations.filter((r) => r.scope === cluster.scope);
+  const scopeNonRelMems = filter.relationsOnly
+    ? []
+    : atlas.memories.filter((m) => m.scope === cluster.scope && !m.is_relation);
+
+  // Deduplicate canonical graph entities by normalized name.
+  const entityMap = new Map<string, EntityAccumulator>();
+  const touchEntity = (
+    norm: string,
+    display: string,
+    type: string | null,
+    rel: AtlasRelation,
+    otherNorm: string,
+  ) => {
+    let acc = entityMap.get(norm);
+    if (!acc) {
+      acc = {
+        norm,
+        label: display,
+        entityType: type,
+        aliases: new Set<string>(),
+        relations: [],
+        neighbors: new Set<string>(),
+        mentionCount: 0,
+        maxImportance: rel.importance,
+      };
+      entityMap.set(norm, acc);
+    }
+    acc.mentionCount += 1;
+    acc.maxImportance = Math.max(acc.maxImportance, rel.importance);
+    if (!acc.entityType && type) {
+      acc.entityType = type;
+    }
+    if (display.length > acc.label.length) {
+      acc.label = display;
+    }
+    for (const a of rel.aliases) {
+      acc.aliases.add(a);
+    }
+    acc.relations.push(rel);
+    acc.neighbors.add(otherNorm);
+  };
+
+  for (const rel of scopeRels) {
+    touchEntity(rel.subject_norm, rel.subject, rel.subject_type, rel, rel.object_norm);
+    touchEntity(rel.object_norm, rel.object, rel.object_type, rel, rel.subject_norm);
+  }
+
+  // Score and rank entities & non-graph memories to enforce MAX_ORBITING_BODIES legibility cap.
+  const allEntities = [...entityMap.values()].map((ent) => {
+    const matched =
+      !needle ||
+      ent.label.toLowerCase().includes(needle) ||
+      ent.norm.toLowerCase().includes(needle) ||
+      [...ent.aliases].some((a) => a.toLowerCase().includes(needle)) ||
+      ent.relations.some((r) => relationMatchesQuery(r, needle));
+    return { ent, matched };
+  });
+
+  allEntities.sort((a, b) => {
+    if (needle && a.matched !== b.matched) {
+      return a.matched ? -1 : 1;
+    }
+    if (b.ent.mentionCount !== a.ent.mentionCount) {
+      return b.ent.mentionCount - a.ent.mentionCount;
+    }
+    if (b.ent.maxImportance !== a.ent.maxImportance) {
+      return b.ent.maxImportance - a.ent.maxImportance;
+    }
+    return a.ent.norm.localeCompare(b.ent.norm);
+  });
+
+  const rankedMemories = scopeNonRelMems.map((mem) => ({
+    mem,
+    matched: !needle || memoryMatchesQuery(mem, needle),
+  }));
+  rankedMemories.sort((a, b) => {
+    if (needle && a.matched !== b.matched) {
+      return a.matched ? -1 : 1;
+    }
+    if (b.mem.importance !== a.mem.importance) {
+      return b.mem.importance - a.mem.importance;
+    }
+    return (b.mem.created_at ?? "").localeCompare(a.mem.created_at ?? "");
+  });
+
+  // Allocate cap across entities (inner orbits) and memories (outer orbits).
+  const totalCandidates = allEntities.length + rankedMemories.length;
+  let entityCap = allEntities.length;
+  let memoryCap = rankedMemories.length;
+  if (totalCandidates > MAX_ORBITING_BODIES) {
+    entityCap = Math.min(
+      allEntities.length,
+      Math.max(18, MAX_ORBITING_BODIES - rankedMemories.length),
+    );
+    memoryCap = Math.min(rankedMemories.length, MAX_ORBITING_BODIES - entityCap);
+  }
+
+  const keptEntities = allEntities.slice(0, entityCap);
+  const keptMemories = rankedMemories.slice(0, memoryCap);
+  const hiddenBodyCount = Math.max(
+    0,
+    totalCandidates - (keptEntities.length + keptMemories.length),
+  );
+
+  // Deterministic golden-angle initialization + bounded 20-step force relaxation for entities.
+  const entityPos = new Map<string, [number, number, number]>();
+  const innerMinR = 1.45;
+  const innerMaxR = 2.55;
+  keptEntities.forEach(({ ent }, idx) => {
+    const theta = idx * GOLDEN_ANGLE;
+    const radialT = keptEntities.length <= 1 ? 0.35 : (idx / (keptEntities.length - 1)) * 0.85;
+    const r = lerp(innerMinR, innerMaxR, radialT);
+    const y = Math.sin(idx * 1.9) * 0.28;
+    entityPos.set(ent.norm, [Math.sin(theta) * r, y, Math.cos(theta) * r]);
+  });
+
+  const keptNorms = keptEntities.map((e) => e.ent.norm);
+  const keptNormSet = new Set(keptNorms);
+
+  if (keptNorms.length > 1) {
+    const disp = new Map<string, [number, number, number]>();
+    for (let step = 0; step < 20; step += 1) {
+      const cooling = 0.16 * (1 - step / 24);
+      for (const norm of keptNorms) {
+        disp.set(norm, [0, 0, 0]);
+      }
+
+      // Pairwise repulsion.
+      for (let i = 0; i < keptNorms.length; i += 1) {
+        const na = keptNorms[i];
+        const pa = entityPos.get(na) as [number, number, number];
+        const da = disp.get(na) as [number, number, number];
+        for (let j = i + 1; j < keptNorms.length; j += 1) {
+          const nb = keptNorms[j];
+          const pb = entityPos.get(nb) as [number, number, number];
+          const db = disp.get(nb) as [number, number, number];
+          const dx = pa[0] - pb[0];
+          const dy = pa[1] - pb[1];
+          const dz = pa[2] - pb[2];
+          const dist = Math.hypot(dx, dy, dz) + 0.05;
+          if (dist < 1.35) {
+            const push = (1.35 - dist) * 0.32;
+            const ux = dx / dist;
+            const uy = dy / dist;
+            const uz = dz / dist;
+            da[0] += ux * push;
+            da[1] += uy * push * 0.4;
+            da[2] += uz * push;
+            db[0] -= ux * push;
+            db[1] -= uy * push * 0.4;
+            db[2] -= uz * push;
+          }
+        }
+      }
+
+      // Edge attraction so linked entities cluster nearby.
+      for (const rel of scopeRels) {
+        if (!keptNormSet.has(rel.subject_norm) || !keptNormSet.has(rel.object_norm)) {
+          continue;
+        }
+        const pa = entityPos.get(rel.subject_norm) as [number, number, number];
+        const pb = entityPos.get(rel.object_norm) as [number, number, number];
+        const da = disp.get(rel.subject_norm) as [number, number, number];
+        const db = disp.get(rel.object_norm) as [number, number, number];
+        const dx = pb[0] - pa[0];
+        const dy = pb[1] - pa[1];
+        const dz = pb[2] - pa[2];
+        const dist = Math.hypot(dx, dy, dz) + 0.05;
+        const desired = 1.05;
+        if (dist > desired) {
+          const pull = (dist - desired) * 0.16;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const uz = dz / dist;
+          da[0] += ux * pull;
+          da[1] += uy * pull * 0.4;
+          da[2] += uz * pull;
+          db[0] -= ux * pull;
+          db[1] -= uy * pull * 0.4;
+          db[2] -= uz * pull;
+        }
+      }
+
+      // Integrate and clamp smoothly onto the inner orbital band.
+      for (const norm of keptNorms) {
+        const p = entityPos.get(norm) as [number, number, number];
+        const d = disp.get(norm) as [number, number, number];
+        let nx = p[0] + clamp(d[0], -1, 1) * cooling;
+        const ny = clamp(p[1] + clamp(d[1], -1, 1) * cooling, -0.45, 0.45);
+        let nz = p[2] + clamp(d[2], -1, 1) * cooling;
+        const r = Math.hypot(nx, nz);
+        if (r < innerMinR || r > innerMaxR) {
+          const targetR = clamp(r, innerMinR, innerMaxR);
+          const scale = targetR / Math.max(0.05, r);
+          nx *= scale;
+          nz *= scale;
+        }
+        p[0] = nx;
+        p[1] = ny;
+        p[2] = nz;
+      }
+    }
+  }
+
+  const bodies: OrbitBody[] = [];
+
+  for (const { ent, matched } of keptEntities) {
+    const pos = entityPos.get(ent.norm) as [number, number, number];
+    const r = Math.hypot(pos[0], pos[2]);
+    const size = clamp(0.18 + Math.log2(1 + ent.mentionCount) * 0.08, 0.18, 0.36);
+    bodies.push({
+      id: `entity:${ent.norm}`,
+      kind: "entity",
+      label: ent.label,
+      subtitle: ent.entityType
+        ? `${ent.entityType} · ${ent.mentionCount} rels`
+        : `entity · ${ent.mentionCount} rels`,
+      scope: cluster.scope,
+      orbitRing: 0,
+      orbitRadius: r,
+      orbitSpeed: 0.065,
+      basePosition: [pos[0], pos[1], pos[2]],
+      radius: size,
+      rgb: palette.entity,
+      glow: needle && !matched ? 0.12 : 0.72,
+      importance: ent.maxImportance,
+      mentionCount: ent.mentionCount,
+      matched,
+      entityNorm: ent.norm,
+      entityType: ent.entityType,
+      aliases: [...ent.aliases].sort(),
+      relations: ent.relations,
+    });
+  }
+
+  // Outer concentric rings for non-graph memories.
+  const outerRingRadii = [3.15, 3.85, 4.55];
+  const usedRings = new Set<number>();
+  if (keptEntities.length > 0) {
+    usedRings.add(2.0);
+  }
+
+  const perRingCap = 12;
+  keptMemories.forEach(({ mem, matched }, idx) => {
+    const ringIdx = Math.min(outerRingRadii.length - 1, Math.floor(idx / perRingCap));
+    const ringCount = Math.min(perRingCap, keptMemories.length - ringIdx * perRingCap);
+    const posInRing = idx - ringIdx * perRingCap;
+    const orbitR = outerRingRadii[ringIdx];
+    usedRings.add(orbitR);
+
+    const theta = (posInRing / Math.max(1, ringCount)) * Math.PI * 2 + ringIdx * 0.55;
+    const y = Math.sin(theta * 2 + ringIdx) * 0.18;
+    const size = clamp(0.14 + mem.importance * 0.14, 0.14, 0.29);
+    const shortTitle = condenseMemoryLabel(mem);
+
+    bodies.push({
+      id: `mem:${mem.memory_id}`,
+      kind: "memory",
+      label: shortTitle,
+      subtitle: `${mem.type} · imp ${mem.importance.toFixed(2)}`,
+      scope: cluster.scope,
+      orbitRing: ringIdx + 1,
+      orbitRadius: orbitR,
+      orbitSpeed: (ringIdx % 2 === 0 ? 1 : -1) * (0.042 - ringIdx * 0.008),
+      basePosition: [Math.sin(theta) * orbitR, y, Math.cos(theta) * orbitR],
+      radius: size,
+      rgb: memoryTypeColor(mem.type, palette),
+      glow: needle && !matched ? 0.08 : 0.45 + mem.importance * 0.35,
+      importance: mem.importance,
+      mentionCount: 0,
+      matched,
+      memory: mem,
+    });
+  });
+
+  // Sort bodies around the sun by azimuth so Left/Right stepping feels spatially clockwise.
+  bodies.sort((a, b) => {
+    if (a.kind !== b.kind) {
+      return a.kind === "entity" ? -1 : 1;
+    }
+    const angA = Math.atan2(a.basePosition[0], a.basePosition[2]);
+    const angB = Math.atan2(b.basePosition[0], b.basePosition[2]);
+    return angA - angB;
+  });
+
+  const edges: ClusterEdge[] = [];
+  for (const rel of scopeRels) {
+    if (!keptNormSet.has(rel.subject_norm) || !keptNormSet.has(rel.object_norm)) {
+      continue;
+    }
+    edges.push({
+      relation: rel,
+      sourceId: `entity:${rel.subject_norm}`,
+      targetId: `entity:${rel.object_norm}`,
+      rgb: palette.edge,
+      lift: 0.35 + rel.importance * 0.35,
+    });
+  }
+
+  const coreRgb = clusterColor(cluster, palette);
+  const coreRadius = clamp(0.42 + Math.log2(2 + cluster.memory_count) * 0.05, 0.42, 0.64);
+
+  return {
+    cluster,
+    coreRadius,
+    coreRgb,
+    coreGlow: cluster.kind === "project" || cluster.detected ? 1.15 : 0.85,
+    ringRadii: [...usedRings].sort((a, b) => a - b),
+    bodies,
+    edges,
+    hiddenBodyCount,
+    totalEntities: entityMap.size,
+    totalMemories: scopeNonRelMems.length,
+    totalRelations: scopeRels.length,
+  };
+}
+
+export function bodyPositionAtTime(body: OrbitBody, timeSec: number, driftEnabled: boolean): Vec3 {
+  if (!driftEnabled || Math.abs(body.orbitSpeed) < 1e-6) {
+    return body.basePosition;
+  }
+  const delta = timeSec * body.orbitSpeed;
+  const cos = Math.cos(delta);
+  const sin = Math.sin(delta);
+  const [x, y, z] = body.basePosition;
+  return [x * cos - z * sin, y, x * sin + z * cos];
+}
+
+function condenseMemoryLabel(mem: AtlasMemory): string {
+  if (mem.key?.trim()) {
+    const k = mem.key.trim();
+    return k.length > 22 ? `${k.slice(0, 20)}..` : k;
+  }
+  const flat = mem.content.replace(/\s+/g, " ").trim();
+  if (flat.length <= 22) {
+    return flat || mem.type;
+  }
+  return `${flat.slice(0, 20)}..`;
+}
+
+export function galaxyCameraForCluster(
+  scene: GalaxyScene,
+  clusterIndex: number,
+  pitch = 0.28,
+): Camera3D {
+  const clampedIdx = clamp(clusterIndex, 0, Math.max(0, scene.clusters.length - 1));
+  const node = scene.clusters[clampedIdx];
+  const yaw = node ? node.angle : 0;
+  const distance =
+    scene.clusters.length <= 1 ? 4.4 : clamp(scene.ringRadius * 1.55 + 2.1, 5.6, 10.6);
+  return {
+    yaw,
+    pitch,
+    zoom: 1,
+    distance,
+    target: [0, 0, 0],
+  };
+}
+
+export function clusterSystemCamera(system: ClusterSystemScene, pitch = 0.36, yaw = 0.2): Camera3D {
+  const maxRing = system.ringRadii.length > 0 ? system.ringRadii[system.ringRadii.length - 1] : 2.2;
+  return {
+    yaw,
+    pitch,
+    zoom: 1,
+    distance: clamp(maxRing * 1.52 + 1.85, 5.0, 9.8),
+    target: [0, 0, 0],
+  };
+}
+
+export function focusBodyCamera(body: OrbitBody, pos: Vec3, pitch = 0.22): Camera3D {
+  const yaw = Math.atan2(pos[0], pos[2]);
+  return {
+    yaw,
+    pitch,
+    zoom: 1.25,
+    distance: body.kind === "entity" ? 5.6 : 6.0,
+    target: [pos[0] * 0.65, pos[1] * 0.5, pos[2] * 0.65],
+  };
+}
+
+export function parseMemoryAtlasResult(raw: Record<string, unknown>): MemoryAtlasResult {
+  const degraded = raw.degraded === true;
+  const reason = typeof raw.reason === "string" ? raw.reason : undefined;
+  const retrieval_id = typeof raw.retrieval_id === "string" ? raw.retrieval_id : null;
+  const request_event_id = typeof raw.request_event_id === "string" ? raw.request_event_id : null;
+  const strategy = typeof raw.strategy === "string" ? raw.strategy : "memory_atlas_v1";
+  const project = typeof raw.project === "string" ? raw.project : null;
+  const scopes = Array.isArray(raw.scopes)
+    ? raw.scopes.filter((s): s is string => typeof s === "string")
+    : [];
+  const detected_stacks = Array.isArray(raw.detected_stacks)
+    ? raw.detected_stacks.filter((s): s is string => typeof s === "string")
+    : [];
+  const limit = typeof raw.limit === "number" && Number.isFinite(raw.limit) ? raw.limit : 250;
+
+  const clusters: AtlasCluster[] = [];
+  if (Array.isArray(raw.clusters)) {
+    for (const item of raw.clusters) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        continue;
+      }
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.scope !== "string") {
+        continue;
+      }
+      const rawKind = obj.kind;
+      const kind: ClusterKind =
+        rawKind === "project" || rawKind === "stack" || rawKind === "global" || rawKind === "other"
+          ? rawKind
+          : "other";
+      clusters.push({
+        scope: obj.scope,
+        kind,
+        detected: obj.detected === true,
+        memory_count: typeof obj.memory_count === "number" ? obj.memory_count : 0,
+        relation_count: typeof obj.relation_count === "number" ? obj.relation_count : 0,
+        entity_count: typeof obj.entity_count === "number" ? obj.entity_count : 0,
+      });
+    }
+  }
+
+  const memories: AtlasMemory[] = [];
+  if (Array.isArray(raw.memories)) {
+    for (const item of raw.memories) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        continue;
+      }
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.memory_id !== "string" || typeof obj.scope !== "string") {
+        continue;
+      }
+      memories.push({
+        memory_id: obj.memory_id,
+        type: typeof obj.type === "string" ? obj.type : "fact",
+        key: typeof obj.key === "string" ? obj.key : null,
+        content: typeof obj.content === "string" ? obj.content : "",
+        scope: obj.scope,
+        confidence: typeof obj.confidence === "number" ? obj.confidence : 0.5,
+        importance: typeof obj.importance === "number" ? obj.importance : 0.5,
+        trust_level: typeof obj.trust_level === "string" ? obj.trust_level : "agent",
+        created_at: typeof obj.created_at === "string" ? obj.created_at : null,
+        is_relation: obj.is_relation === true,
+      });
+    }
+  }
+
+  const relations: AtlasRelation[] = [];
+  if (Array.isArray(raw.relations)) {
+    for (const item of raw.relations) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        continue;
+      }
+      const obj = item as Record<string, unknown>;
+      if (
+        typeof obj.memory_id !== "string" ||
+        typeof obj.subject !== "string" ||
+        typeof obj.subject_norm !== "string" ||
+        typeof obj.predicate !== "string" ||
+        typeof obj.object !== "string" ||
+        typeof obj.object_norm !== "string" ||
+        typeof obj.scope !== "string"
+      ) {
+        continue;
+      }
+      relations.push({
+        memory_id: obj.memory_id,
+        subject: obj.subject,
+        subject_norm: obj.subject_norm,
+        subject_type: typeof obj.subject_type === "string" ? obj.subject_type : null,
+        predicate: obj.predicate,
+        object: obj.object,
+        object_norm: obj.object_norm,
+        object_type: typeof obj.object_type === "string" ? obj.object_type : null,
+        aliases: Array.isArray(obj.aliases)
+          ? obj.aliases.filter((a): a is string => typeof a === "string")
+          : [],
+        triple:
+          typeof obj.triple === "string"
+            ? obj.triple
+            : `(${obj.subject}) --[${obj.predicate}]--> (${obj.object})`,
+        content: typeof obj.content === "string" ? obj.content : "",
+        scope: obj.scope,
+        confidence: typeof obj.confidence === "number" ? obj.confidence : 0.5,
+        importance: typeof obj.importance === "number" ? obj.importance : 0.5,
+        created_at: typeof obj.created_at === "string" ? obj.created_at : null,
+      });
+    }
+  }
+
+  return {
+    degraded,
+    reason,
+    retrieval_id,
+    request_event_id,
+    strategy,
+    project,
+    scopes,
+    detected_stacks,
+    clusters,
+    memories,
+    relations,
+    total_memories: typeof raw.total_memories === "number" ? raw.total_memories : memories.length,
+    total_relations:
+      typeof raw.total_relations === "number" ? raw.total_relations : relations.length,
+    limit,
+  };
+}
