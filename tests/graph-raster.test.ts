@@ -228,7 +228,7 @@ describe("graph-raster 3D Bayer framebuffer", () => {
     assert.notEqual(rawFrames[0], rawFrames[2]);
   });
 
-  it("renders drawEclipseBackdrop and drawStipplePoint with strict width and reset invariants", () => {
+  it("renders drawCosmicBackdrop with jittered + starfield, distant galaxies, and drawStipplePoint invariants", () => {
     for (const dark of [true, false]) {
       for (const [width, height] of [
         [68, 20],
@@ -240,7 +240,7 @@ describe("graph-raster 3D Bayer framebuffer", () => {
           camera: makeCamera({ yaw: 0.4, pitch: 0.25 }),
           theme: { depth: "truecolor", dark },
         });
-        fb.drawEclipseBackdrop(1.5, [84, 244, 142], [64, 212, 238]);
+        fb.drawCosmicBackdrop(1.5, [84, 244, 142], [64, 212, 238]);
         fb.drawStipplePoint([1.5, 0.1, 1.2], [112, 194, 252], false);
         fb.drawStipplePoint([-1.8, -0.1, -1.4], [248, 194, 84], true);
 
@@ -252,10 +252,34 @@ describe("graph-raster 3D Bayer framebuffer", () => {
             assert.ok(line.endsWith("\x1b[0m"));
           }
         }
-        const plain = lines.map(stripAnsi).join("\n");
-        assert.ok(plain.includes("+"), "eclipse backdrop should emit architectural + grid");
-        assert.ok(/[·.,:+*]/.test(plain), "eclipse backdrop should emit stippled corona");
+        const plainRows = lines.map(stripAnsi);
+        const plain = plainRows.join("\n");
+        assert.ok(plain.includes("+"), "cosmic backdrop should emit + stars");
+        assert.ok(
+          /[·.,:+*]/.test(plain),
+          "cosmic backdrop should emit starfield and galaxy stipple",
+        );
         assert.ok(/[·◦]/.test(plain), "stipple points should emit orbital markers");
+
+        // Verify `+` stars are randomly jittered rather than locked to a rigid grid.
+        const modX = new Set<number>();
+        const modY = new Set<number>();
+        plainRows.forEach((row, y) => {
+          for (let x = 0; x < row.length; x += 1) {
+            if (row[x] === "+") {
+              modX.add(x % 14);
+              modY.add(y % 7);
+            }
+          }
+        });
+        assert.ok(
+          modX.size >= 3,
+          `expected randomly offset + stars in X, got ${modX.size} mod buckets`,
+        );
+        assert.ok(
+          modY.size >= 3,
+          `expected randomly offset + stars in Y, got ${modY.size} mod buckets`,
+        );
       }
     }
   });

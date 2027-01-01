@@ -3,7 +3,15 @@
  * for Corvus's 3D Memory Graph.
  */
 
-import { type Camera3D, type Rgb, type Vec3, clamp, lerp, parseHexRgb } from "./graph-raster.ts";
+import {
+  type Camera3D,
+  type Rgb,
+  type Vec3,
+  clamp,
+  lerp,
+  mixRgb,
+  parseHexRgb,
+} from "./graph-raster.ts";
 import type { OmpTheme } from "./omp.ts";
 
 export type ClusterKind = "project" | "stack" | "global" | "other";
@@ -381,12 +389,12 @@ export function buildPalette(theme: OmpTheme | undefined): GraphPalette {
       cardText: [24, 30, 44],
       cardMuted: [92, 104, 124],
       memoryTypes: {
-        decision: [182, 118, 18],
-        procedure: [22, 132, 74],
-        preference: [176, 54, 104],
-        fact: [28, 108, 184],
-        observation: [118, 78, 186],
-        profile: [178, 92, 40],
+        decision: [192, 118, 14],
+        procedure: [194, 72, 46],
+        preference: [184, 44, 118],
+        fact: [26, 104, 198],
+        observation: [124, 68, 196],
+        profile: [18, 132, 148],
       },
     };
   }
@@ -407,12 +415,12 @@ export function buildPalette(theme: OmpTheme | undefined): GraphPalette {
     cardText: [234, 242, 252],
     cardMuted: [146, 166, 194],
     memoryTypes: {
-      decision: [248, 194, 84],
-      procedure: [88, 230, 152],
-      preference: [244, 134, 168],
-      fact: [112, 194, 252],
-      observation: [188, 156, 252],
-      profile: [252, 166, 110],
+      decision: [252, 198, 78],
+      procedure: [255, 132, 112],
+      preference: [246, 112, 184],
+      fact: [98, 186, 255],
+      observation: [194, 144, 255],
+      profile: [108, 236, 244],
     },
   };
 }
@@ -432,6 +440,64 @@ export function clusterColor(cluster: AtlasCluster, palette: GraphPalette): Rgb 
 
 export function memoryTypeColor(type: string, palette: GraphPalette): Rgb {
   return palette.memoryTypes[type.toLowerCase()] ?? palette.memoryTypes.fact;
+}
+
+const DARK_CONTRAST_WHEEL: readonly Rgb[] = [
+  [255, 118, 152], // coral rose
+  [252, 202, 82], // warm gold
+  [194, 140, 255], // electric violet
+  [64, 152, 255], // sapphire cobalt
+  [255, 154, 92], // warm tangerine
+  [244, 116, 224], // magenta orchid
+  [92, 242, 168], // bright mint
+  [86, 232, 244], // ice cyan
+];
+
+const LIGHT_CONTRAST_WHEEL: readonly Rgb[] = [
+  [196, 48, 96], // crimson rose
+  [188, 114, 14], // deep amber
+  [126, 66, 196], // royal violet
+  [24, 102, 196], // cobalt blue
+  [198, 86, 36], // burnt coral
+  [168, 44, 152], // deep orchid
+  [18, 138, 78], // forest emerald
+  [14, 128, 154], // deep teal
+];
+
+/**
+ * Euclidean RGB color distance (`0..441`).
+ */
+export function rgbDistance(a: Rgb, b: Rgb): number {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+/**
+ * Ensure an orbiting planet, entity, or satellite contrasts visibly against its
+ * system's central sun while adding subtle deterministic per-body hue variety.
+ */
+export function contrastingOrbColor(baseRgb: Rgb, sunRgb: Rgb, seed: number, dark: boolean): Rgb {
+  const wheel = dark ? DARK_CONTRAST_WHEEL : LIGHT_CONTRAST_WHEEL;
+  const minDist = dark ? 145 : 105;
+  // Keep only wheel hues that clearly contrast with the central sun; fall back to the 3 farthest.
+  const farEnough = wheel.filter((c) => rgbDistance(c, sunRgb) >= minDist);
+  const pool =
+    farEnough.length >= 3
+      ? farEnough
+      : [...wheel].sort((a, b) => rgbDistance(b, sunRgb) - rgbDistance(a, sunRgb)).slice(0, 3);
+  const idx = ((Math.floor(seed) % pool.length) + pool.length) % pool.length;
+
+  let chosen = baseRgb;
+  if (rgbDistance(baseRgb, sunRgb) < minDist) {
+    chosen = pool[idx];
+  } else {
+    // Subtle deterministic jewel-tone variation so sibling planets don't look flat/monochrome.
+    const partner = pool[(idx + 1) % pool.length];
+    const blended = mixRgb(chosen, partner, 0.22);
+    if (rgbDistance(blended, sunRgb) >= minDist) {
+      chosen = blended;
+    }
+  }
+  return chosen;
 }
 
 /**
@@ -620,16 +686,28 @@ export function buildGalaxyScene(
             : 0.35;
     const glow = needle && matchCount === 0 ? glowBase * 0.22 : glowBase;
 
-    const satCount = clamp(Math.min(6, Math.ceil(visibleCount / 2)), 0, 6);
+    const dark = palette.bg[0] < 128;
+    const satCount = clamp(
+      Math.min(6, Math.max(visibleCount > 0 ? 2 : 0, Math.ceil(visibleCount / 2))),
+      0,
+      6,
+    );
     const satellites: GalaxyClusterNode["satellites"] = [];
     for (let s = 0; s < satCount; s += 1) {
       const isRelSat = s < Math.min(3, scopeRels.length);
+      const sampleMem = scopeMems.length > 0 ? scopeMems[s % scopeMems.length] : undefined;
+      const rawSatRgb = isRelSat
+        ? palette.entity
+        : sampleMem
+          ? memoryTypeColor(sampleMem.type, palette)
+          : baseRgb;
+      const satRgb = contrastingOrbColor(rawSatRgb, baseRgb, index * 2 + s, dark);
       satellites.push({
         orbitRadius: radius + 0.28 + (s % 3) * 0.16,
         phase: s * GOLDEN_ANGLE + index * 0.7,
         speed: (s % 2 === 0 ? 1 : -1) * (0.45 + (s % 3) * 0.18),
         tilt: ((s % 3) - 1) * 0.32,
-        rgb: isRelSat ? palette.entity : baseRgb,
+        rgb: satRgb,
       });
     }
 
@@ -886,12 +964,15 @@ export function buildClusterSystem(
     }
   }
 
+  const dark = palette.bg[0] < 128;
+  const coreRgb = clusterColor(cluster, palette);
   const bodies: OrbitBody[] = [];
 
-  for (const { ent, matched } of keptEntities) {
+  keptEntities.forEach(({ ent, matched }, entIdx) => {
     const pos = entityPos.get(ent.norm) as [number, number, number];
     const r = Math.hypot(pos[0], pos[2]);
     const size = clamp(0.18 + Math.log2(1 + ent.mentionCount) * 0.08, 0.18, 0.36);
+    const entityRgb = contrastingOrbColor(palette.entity, coreRgb, entIdx, dark);
     bodies.push({
       id: `entity:${ent.norm}`,
       kind: "entity",
@@ -906,7 +987,7 @@ export function buildClusterSystem(
       orbitSpeed: 0.065,
       basePosition: [pos[0], pos[1], pos[2]],
       radius: size,
-      rgb: palette.entity,
+      rgb: entityRgb,
       glow: needle && !matched ? 0.12 : 0.72,
       importance: ent.maxImportance,
       mentionCount: ent.mentionCount,
@@ -916,7 +997,7 @@ export function buildClusterSystem(
       aliases: [...ent.aliases].sort(),
       relations: ent.relations,
     });
-  }
+  });
 
   // Outer concentric rings for non-graph memories, proportionally balanced across up to 4 rings.
   const outerRingRadii = [3.1, 3.8, 4.5, 5.2];
@@ -977,7 +1058,12 @@ export function buildClusterSystem(
         orbitSpeed: (ringIdx % 2 === 0 ? 1 : -1) * Math.max(0.016, 0.042 - ringIdx * 0.007),
         basePosition: [Math.sin(theta) * orbitR, y, Math.cos(theta) * orbitR],
         radius: size,
-        rgb: memoryTypeColor(mem.type, palette),
+        rgb: contrastingOrbColor(
+          memoryTypeColor(mem.type, palette),
+          coreRgb,
+          memIdx + ringIdx * 2,
+          dark,
+        ),
         glow: needle && !matched ? 0.08 : 0.45 + mem.importance * 0.35,
         importance: mem.importance,
         mentionCount: 0,
@@ -1011,7 +1097,6 @@ export function buildClusterSystem(
     });
   }
 
-  const coreRgb = clusterColor(cluster, palette);
   const coreRadius = clamp(0.42 + Math.log2(2 + cluster.memory_count) * 0.05, 0.42, 0.64);
 
   return {
