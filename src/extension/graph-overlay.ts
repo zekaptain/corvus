@@ -10,25 +10,27 @@
 import type { BridgePort } from "./bridge.ts";
 import {
   type AtlasCluster,
-  type CameraTransition,
+  type CameraSpringState,
   type ClusterSystemScene,
   type GalaxyScene,
   type GraphPalette,
   type MemoryAtlasResult,
+  type MemoryTypeFilter,
   type OrbitBody,
-  TRANSITION_CLUSTER_MS,
-  TRANSITION_DIVE_MS,
-  TRANSITION_FOCUS_MS,
   applyIdleSway,
+  availableTypeFilters,
   bodyPositionAtTime,
   buildClusterSystem,
   buildGalaxyScene,
   buildPalette,
   clusterSystemCamera,
+  computeFocalLens,
+  createCameraSpring,
+  eclipseAccentPair,
   focusBodyCamera,
   galaxyCameraForCluster,
-  interpolateCamera,
   parseMemoryAtlasResult,
+  stepCameraSpring,
 } from "./graph-layout.ts";
 import {
   type Camera3D,
@@ -37,6 +39,7 @@ import {
   type Vec3,
   clamp,
   formatFgSgr,
+  mixRgb,
   resolveColorDepth,
   sanitizeCellText,
   scaleRgb,
@@ -53,7 +56,8 @@ export const CORVUS_GRAPH_SHORTCUT = "alt+shift+g";
 export const CORVUS_GRAPH_SHORTCUT_LABEL = "Alt+Shift+G";
 
 const DEFAULT_TERMINAL_ROWS = 30;
-const FRAME_INTERVAL_MS = 60;
+const ACTIVE_FRAME_INTERVAL_MS = 33;
+const IDLE_FRAME_INTERVAL_MS = 50;
 const DEFAULT_ATLAS_TIMEOUT_MS = 4_000;
 const DEFAULT_ATLAS_LIMIT = 250;
 
@@ -239,7 +243,7 @@ export async function resolveGraphDocument(
       for (const ent of entities) {
         const aliasPart =
           ent.aliases && ent.aliases.length > 0 ? ` aliases=[${ent.aliases.join(", ")}]` : "";
-        lines.push(`    * ${ent.label} (${ent.subtitle})${aliasPart}`);
+        lines.push(`    * ${ent.fullLabel} (${ent.subtitle})${aliasPart}`);
       }
     }
     const rels = sys.edges.slice(0, 10);
@@ -392,6 +396,7 @@ export interface GraphViewController {
     selectedClusterIndex: number;
     selectedBodyIndex: number;
     relationsOnly: boolean;
+    typeFilter: MemoryTypeFilter;
     allScopes: boolean;
     filterEditing: boolean;
     filterQuery: string;
@@ -400,6 +405,7 @@ export interface GraphViewController {
     errorMessage: string | null;
     cardScroll: number;
     timerActive: boolean;
+    timerIntervalMs: number | null;
   };
 }
 
@@ -432,11 +438,13 @@ export function createGraphView(
 
   let mode: GraphViewMode = "galaxy";
   let relationsOnly = false;
+  let typeFilter: MemoryTypeFilter = "all";
   let filterEditing = false;
   let filterQuery = "";
   let paused = false;
   let pausedAtSec = 0;
   let motionElapsedSec = 0;
+  let shimmerElapsedSec = 0;
   let lastTickMs = startMs;
 
   let selectedClusterIndex = 0;
@@ -447,57 +455,36 @@ export function createGraphView(
   let galaxyScene: GalaxyScene | null = null;
   let clusterSystem: ClusterSystemScene | null = null;
 
-  let camera: Camera3D = {
+  let cameraTarget: Camera3D = {
     yaw: 0,
     pitch: userPitch,
     zoom: 1,
     distance: 9.0,
     target: [0, 0, 0],
   };
-  let transition: CameraTransition | null = null;
+  let cameraSpring: CameraSpringState = createCameraSpring(cameraTarget);
+  let lastSpringMs = startMs;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let timerIntervalMs: number | null = null;
 
   const currentMotionTimeSec = (): number => {
     const tNow = now();
+    const dtSec = Math.max(0, (tNow - lastTickMs) / 1000);
     if (!paused) {
-      motionElapsedSec += Math.max(0, (tNow - lastTickMs) / 1000);
+      motionElapsedSec += dtSec * (mode === "card" ? 0.25 : 1.0);
+      shimmerElapsedSec += dtSec;
     }
     lastTickMs = tNow;
     return paused ? pausedAtSec : motionElapsedSec;
   };
 
-  const isTransitionActive = (): boolean => {
-    if (!transition) {
-      return false;
+  const advanceSpring = (): void => {
+    const tNow = now();
+    const dtSec = Math.max(0, (tNow - lastSpringMs) / 1000);
+    lastSpringMs = tNow;
+    if (!cameraSpring.settled) {
+      cameraSpring = stepCameraSpring(cameraSpring, cameraTarget, dtSec);
     }
-    return now() - transition.startMs < transition.durationMs;
-  };
-
-  const activeCamera = (): Camera3D => {
-    let base = camera;
-    if (transition) {
-      const elapsed = now() - transition.startMs;
-      const t = clamp(elapsed / Math.max(1, transition.durationMs), 0, 1);
-      base = interpolateCamera(transition.from, transition.to, t);
-      if (t >= 1) {
-        camera = transition.to;
-        transition = null;
-        base = camera;
-        syncTimer();
-      }
-    }
-    return applyIdleSway(base, currentMotionTimeSec(), !paused && mode !== "card");
-  };
-
-  const startTransition = (to: Camera3D, durationMs: number): void => {
-    const current = activeCamera();
-    transition = {
-      from: current,
-      to,
-      startMs: now(),
-      durationMs,
-    };
-    syncTimer();
   };
 
   const stopTimer = (): void => {
@@ -505,6 +492,7 @@ export function createGraphView(
       clearInterval(timer);
       timer = null;
     }
+    timerIntervalMs = null;
   };
 
   const syncTimer = (): void => {
@@ -512,23 +500,57 @@ export function createGraphView(
       stopTimer();
       return;
     }
-    const needTimer = !paused || isTransitionActive();
-    if (needTimer && timer === null) {
+    const desiredMs = !cameraSpring.settled
+      ? ACTIVE_FRAME_INTERVAL_MS
+      : !paused
+        ? IDLE_FRAME_INTERVAL_MS
+        : null;
+    if (desiredMs === null) {
+      stopTimer();
+      return;
+    }
+    if (timer === null || timerIntervalMs !== desiredMs) {
+      stopTimer();
+      timerIntervalMs = desiredMs;
       lastTickMs = now();
+      lastSpringMs = now();
       timer = setInterval(() => {
         if (disposed) {
           stopTimer();
           return;
         }
-        if (paused && !isTransitionActive()) {
+        advanceSpring();
+        if (paused && cameraSpring.settled) {
           stopTimer();
+          tui.requestRender();
           return;
         }
+        syncTimer();
         tui.requestRender();
-      }, FRAME_INTERVAL_MS);
-    } else if (!needTimer && timer !== null) {
-      stopTimer();
+      }, desiredMs);
     }
+  };
+
+  const activeCamera = (): Camera3D => {
+    const wasSettled = cameraSpring.settled;
+    advanceSpring();
+    if (!wasSettled && cameraSpring.settled) {
+      syncTimer();
+    }
+    return applyIdleSway(cameraSpring.current, currentMotionTimeSec(), !paused && mode !== "card");
+  };
+
+  const setCameraTarget = (to: Camera3D, immediate = false): void => {
+    if (immediate) {
+      cameraTarget = to;
+      cameraSpring = createCameraSpring(to);
+      lastSpringMs = now();
+    } else {
+      advanceSpring();
+      cameraTarget = to;
+      cameraSpring = stepCameraSpring(cameraSpring, cameraTarget, 0);
+    }
+    syncTimer();
   };
 
   const rebuildScenes = (preserveSelection = true): void => {
@@ -547,6 +569,7 @@ export function createGraphView(
       selectedClusterIndex = 0;
       clusterSystem = null;
       selectedBodyIndex = 0;
+      typeFilter = "all";
       mode = "galaxy";
       return;
     }
@@ -561,10 +584,14 @@ export function createGraphView(
 
     const activeCluster = galaxyScene.clusters[selectedClusterIndex]?.cluster;
     if (activeCluster) {
+      const allowedTypes = availableTypeFilters(atlas, activeCluster, relationsOnly);
+      if (!allowedTypes.includes(typeFilter)) {
+        typeFilter = "all";
+      }
       clusterSystem = buildClusterSystem(
         atlas,
         activeCluster,
-        { relationsOnly, filterQuery },
+        { relationsOnly, filterQuery, typeFilter },
         palette,
       );
       if (clusterSystem.bodies.length === 0) {
@@ -612,6 +639,7 @@ export function createGraphView(
       return false;
     }
 
+    typeFilter = "all";
     selectedClusterIndex = targetClusterIdx;
     rebuildScenes(false);
     selectedClusterIndex = targetClusterIdx;
@@ -619,11 +647,12 @@ export function createGraphView(
       clusterSystem = buildClusterSystem(
         atlas,
         galaxyScene.clusters[targetClusterIdx].cluster,
-        { relationsOnly, filterQuery },
+        { relationsOnly, filterQuery, typeFilter },
         palette,
       );
       const matchedBodyIdx = clusterSystem.bodies.findIndex(
         (b) =>
+          b.fullLabel.toLowerCase().includes(needle) ||
           b.label.toLowerCase().includes(needle) ||
           (b.entityNorm ?? "").includes(needle) ||
           b.matched,
@@ -634,9 +663,9 @@ export function createGraphView(
       const body = clusterSystem.bodies[selectedBodyIndex];
       if (body) {
         const pos = bodyPositionAtTime(body, currentMotionTimeSec(), !paused);
-        startTransition(focusBodyCamera(body, pos, userPitch), TRANSITION_DIVE_MS);
+        setCameraTarget(focusBodyCamera(body, pos, userPitch));
       } else {
-        startTransition(clusterSystemCamera(clusterSystem, userPitch), TRANSITION_DIVE_MS);
+        setCameraTarget(clusterSystemCamera(clusterSystem, userPitch));
       }
       return true;
     }
@@ -678,18 +707,16 @@ export function createGraphView(
           filterQuery = target;
           rebuildScenes(false);
           if (!jumpToFilterMatch(target) && galaxyScene) {
-            startTransition(
-              galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch),
-              TRANSITION_CLUSTER_MS,
-            );
+            setCameraTarget(galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch));
           }
         } else if (galaxyScene) {
           if (mode === "galaxy") {
-            camera = galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch);
-            transition = null;
+            setCameraTarget(
+              galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch),
+              true,
+            );
           } else if (clusterSystem) {
-            camera = clusterSystemCamera(clusterSystem, userPitch);
-            transition = null;
+            setCameraTarget(clusterSystemCamera(clusterSystem, userPitch), true);
           }
         }
         syncTimer();
@@ -720,19 +747,17 @@ export function createGraphView(
     }
     const len = galaxyScene.clusters.length;
     selectedClusterIndex = (((selectedClusterIndex + delta) % len) + len) % len;
+    typeFilter = "all";
     if (atlas) {
       clusterSystem = buildClusterSystem(
         atlas,
         galaxyScene.clusters[selectedClusterIndex].cluster,
-        { relationsOnly, filterQuery },
+        { relationsOnly, filterQuery, typeFilter },
         palette,
       );
       selectedBodyIndex = 0;
     }
-    startTransition(
-      galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch),
-      TRANSITION_CLUSTER_MS,
-    );
+    setCameraTarget(galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch));
   };
 
   const stepBody = (delta: number): void => {
@@ -744,7 +769,29 @@ export function createGraphView(
     cardScroll = 0;
     const body = clusterSystem.bodies[selectedBodyIndex];
     const pos = bodyPositionAtTime(body, currentMotionTimeSec(), !paused);
-    startTransition(focusBodyCamera(body, pos, userPitch), TRANSITION_FOCUS_MS);
+    setCameraTarget(focusBodyCamera(body, pos, mode === "card" ? 0.14 : userPitch));
+  };
+
+  const cycleTypeFilter = (): void => {
+    if (!atlas || !galaxyScene) {
+      return;
+    }
+    const activeCluster = galaxyScene.clusters[selectedClusterIndex]?.cluster;
+    if (!activeCluster) {
+      return;
+    }
+    const available = availableTypeFilters(atlas, activeCluster, relationsOnly);
+    const curIdx = available.indexOf(typeFilter);
+    typeFilter = available[(curIdx + 1) % available.length] ?? "all";
+    cardScroll = 0;
+    rebuildScenes(true);
+    if (clusterSystem && clusterSystem.bodies.length > 0) {
+      const body = clusterSystem.bodies[selectedBodyIndex];
+      const pos = bodyPositionAtTime(body, currentMotionTimeSec(), !paused);
+      setCameraTarget(focusBodyCamera(body, pos, mode === "card" ? 0.14 : userPitch));
+    } else if (clusterSystem) {
+      setCameraTarget(clusterSystemCamera(clusterSystem, userPitch));
+    }
   };
 
   const jumpConnectedEdge = (): void => {
@@ -773,7 +820,7 @@ export function createGraphView(
         cardScroll = 0;
         const body = clusterSystem.bodies[selectedBodyIndex];
         const pos = bodyPositionAtTime(body, currentMotionTimeSec(), !paused);
-        startTransition(focusBodyCamera(body, pos, userPitch), TRANSITION_FOCUS_MS);
+        setCameraTarget(focusBodyCamera(body, pos, mode === "card" ? 0.14 : userPitch));
         return;
       }
     }
@@ -788,26 +835,25 @@ export function createGraphView(
     if (!targetCluster) {
       return;
     }
+    typeFilter = "all";
     clusterSystem = buildClusterSystem(
       atlas,
       targetCluster,
-      { relationsOnly, filterQuery },
+      { relationsOnly, filterQuery, typeFilter },
       palette,
     );
     selectedBodyIndex = 0;
     cardScroll = 0;
     mode = "cluster";
-    startTransition(clusterSystemCamera(clusterSystem, userPitch), TRANSITION_DIVE_MS);
+    setCameraTarget(clusterSystemCamera(clusterSystem, userPitch));
   };
 
   const swoopOutToGalaxy = (): void => {
     mode = "galaxy";
+    typeFilter = "all";
     cardScroll = 0;
     if (galaxyScene) {
-      startTransition(
-        galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch),
-        TRANSITION_DIVE_MS,
-      );
+      setCameraTarget(galaxyCameraForCluster(galaxyScene, selectedClusterIndex, userPitch));
     }
   };
 
@@ -819,14 +865,14 @@ export function createGraphView(
     cardScroll = 0;
     const body = clusterSystem.bodies[selectedBodyIndex];
     const pos = bodyPositionAtTime(body, currentMotionTimeSec(), !paused);
-    startTransition(focusBodyCamera(body, pos, 0.14), TRANSITION_FOCUS_MS);
+    setCameraTarget(focusBodyCamera(body, pos, 0.14));
   };
 
   const closeNodeCard = (): void => {
     mode = "cluster";
     cardScroll = 0;
     if (clusterSystem) {
-      startTransition(clusterSystemCamera(clusterSystem, userPitch), TRANSITION_FOCUS_MS);
+      setCameraTarget(clusterSystemCamera(clusterSystem, userPitch));
     }
   };
 
@@ -861,10 +907,17 @@ export function createGraphView(
       return ["No memory details available."];
     }
     const shortId = mem.memory_id.slice(-8);
-    lines.push(`Scope: ${mem.scope}  |  Type: ${mem.type}  |  [mem:${shortId}]`);
-    lines.push(
-      `Importance: ${mem.importance.toFixed(2)}  |  Confidence: ${mem.confidence.toFixed(2)}  |  Trust: ${mem.trust_level}`,
-    );
+    if (wrapWidth < 56) {
+      lines.push(`${mem.scope} · ${mem.type} · [mem:${shortId}]`);
+      lines.push(
+        `Imp ${mem.importance.toFixed(2)} · Conf ${mem.confidence.toFixed(2)} · Trust ${mem.trust_level}`,
+      );
+    } else {
+      lines.push(`Scope: ${mem.scope}  |  Type: ${mem.type}  |  [mem:${shortId}]`);
+      lines.push(
+        `Importance: ${mem.importance.toFixed(2)}  |  Confidence: ${mem.confidence.toFixed(2)}  |  Trust: ${mem.trust_level}`,
+      );
+    }
     if (mem.key) {
       lines.push(`Key: ${mem.key}`);
     }
@@ -890,7 +943,9 @@ export function createGraphView(
       return;
     }
 
-    fb.drawStarfield(timeSec, 44);
+    const activeCluster = galaxyScene.clusters[selectedClusterIndex]?.cluster;
+    const [eclipsePrimary, eclipseSecondary] = eclipseAccentPair(activeCluster, palette);
+    fb.drawEclipseBackdrop(timeSec, eclipsePrimary, eclipseSecondary);
     if (galaxyScene.ringRadius > 0.1) {
       fb.drawRing([0, 0, 0], galaxyScene.ringRadius, { tiltX: 0.06, dashed: true }, palette.ring);
     }
@@ -952,18 +1007,29 @@ export function createGraphView(
     sys: ClusterSystemScene,
     timeSec: number,
   ): void => {
-    fb.drawStarfield(timeSec, 48);
+    const dimScene = mode === "card" ? 0.45 : 1.0;
+    const dimRgb = (rgb: Rgb): Rgb => (dimScene < 1 ? mixRgb(palette.bg, rgb, dimScene) : rgb);
+
+    const [eclipsePrimary, eclipseSecondary] = eclipseAccentPair(sys.cluster, palette);
+    fb.drawEclipseBackdrop(timeSec, dimRgb(eclipsePrimary), dimRgb(eclipseSecondary));
 
     // Concentric orbital rings.
     for (const r of sys.ringRadii) {
-      fb.drawRing([0, 0, 0], r, { tiltX: 0.04, dashed: true }, palette.ring);
+      fb.drawRing([0, 0, 0], r, { tiltX: 0.04, dashed: true }, dimRgb(palette.ring));
     }
 
     // Central scope star.
-    fb.drawOrb([0, 0, 0], sys.coreRadius, sys.coreRgb, sys.coreGlow);
-    fb.drawLabel([0, -sys.coreRadius - 0.28, 0], `★ ${sys.cluster.scope}`, sys.coreRgb, 80, true);
+    fb.drawOrb([0, 0, 0], sys.coreRadius, dimRgb(sys.coreRgb), sys.coreGlow * dimScene);
+    fb.drawLabel(
+      [0, -sys.coreRadius - 0.28, 0],
+      `★ ${sys.cluster.scope}`,
+      dimRgb(sys.coreRgb),
+      80,
+      true,
+    );
 
     const focusedBody = sys.bodies[selectedBodyIndex];
+    const lens = computeFocalLens(sys, selectedBodyIndex, filterQuery);
     const bodyPositions = new Map<string, Vec3>();
     for (const body of sys.bodies) {
       bodyPositions.set(body.id, bodyPositionAtTime(body, timeSec, !paused));
@@ -979,20 +1045,34 @@ export function createGraphView(
       const touchesFocused =
         focusedBody !== undefined &&
         (edge.sourceId === focusedBody.id || edge.targetId === focusedBody.id);
-      const arcRgb = touchesFocused ? palette.edgeHighlight : edge.rgb;
-      fb.drawArc(pa, pb, edge.lift, arcRgb, {
-        highlight: touchesFocused,
+      const bothCollapsed =
+        !lens.expandedIds.has(edge.sourceId) && !lens.expandedIds.has(edge.targetId);
+      const rawArcRgb = touchesFocused
+        ? palette.edgeHighlight
+        : bothCollapsed
+          ? scaleRgb(edge.rgb, 0.55)
+          : edge.rgb;
+      fb.drawArc(pa, pb, edge.lift, dimRgb(rawArcRgb), {
+        highlight: touchesFocused && mode !== "card",
         label: touchesFocused ? edge.relation.predicate : undefined,
-        labelRgb: palette.edgeHighlight,
+        labelRgb: dimRgb(palette.edgeHighlight),
         labelPriority: 65,
       });
     }
 
-    // Draw orbiting entities and non-graph memories.
+    // Draw focal-neighborhood expanded orbs and collapse distant peers to orbital stipple points.
     sys.bodies.forEach((body, idx) => {
       const pos = bodyPositions.get(body.id) ?? body.basePosition;
       const isSelected = idx === selectedBodyIndex;
+      const isExpanded = lens.expandedIds.has(body.id);
+      const isNeighbor = lens.neighborIds.has(body.id);
       const dimmed = Boolean(filterQuery.trim()) && !body.matched;
+
+      if (!isExpanded) {
+        fb.drawStipplePoint(pos, dimRgb(body.rgb), dimmed);
+        return;
+      }
+
       const rgb = dimmed ? scaleRgb(body.rgb, 0.35) : body.rgb;
       const glow = isSelected ? 1.15 : dimmed ? 0.05 : body.glow;
 
@@ -1000,80 +1080,78 @@ export function createGraphView(
         fb.drawRing(
           pos,
           body.radius + 0.24,
-          { tiltX: 0.5, dashed: false, highlight: true, segments: 32 },
-          body.rgb,
+          { tiltX: 0.5, dashed: false, highlight: mode !== "card", segments: 32 },
+          dimRgb(body.rgb),
         );
       }
 
-      fb.drawOrb(pos, isSelected ? body.radius * 1.18 : body.radius, rgb, glow);
+      fb.drawOrb(pos, isSelected ? body.radius * 1.18 : body.radius, dimRgb(rgb), glow * dimScene);
 
-      const labelPos: Vec3 = [pos[0], pos[1] - body.radius - 0.24, pos[2]];
-      const labelText = isSelected ? `▸ ${body.label}` : body.label;
-      const priority = isSelected ? 98 : body.kind === "entity" ? 50 + body.mentionCount : 25;
-      fb.drawLabel(labelPos, labelText, isSelected ? palette.cardText : rgb, priority, isSelected);
+      // Focus-first minimal labels: only selected body and direct 1-hop connected neighbors.
+      if (isSelected || isNeighbor) {
+        const labelPos: Vec3 = [pos[0], pos[1] - body.radius - 0.24, pos[2]];
+        const labelText = isSelected ? `▸ ${body.label}` : body.label;
+        const priority = isSelected ? 98 : 60 + Math.min(15, body.mentionCount);
+        fb.drawLabel(
+          labelPos,
+          labelText,
+          dimRgb(isSelected ? palette.cardText : rgb),
+          priority,
+          isSelected,
+        );
+      }
     });
 
-    // If in NodeCard mode, float a crisp booldeck 3D card centered directly toward the camera.
+    // Stationary integer-locked inspection card with perimeter rim shimmer.
     if (mode === "card" && focusedBody) {
-      const cam = fb.camera;
-      // Inverse of GraphFramebuffer.project(): view-space (0, 0, z2) maps to world:
-      // rx = z2*cosPitch*sinYaw, ry = z2*sinPitch, rz = z2*cosPitch*cosYaw.
-      const camDist = Math.max(1.2, cam.distance / Math.max(0.25, cam.zoom));
-      const cardZ2 = camDist - 2.3;
-      const cosY = Math.cos(cam.yaw);
-      const sinY = Math.sin(cam.yaw);
-      const cosP = Math.cos(cam.pitch);
-      const sinP = Math.sin(cam.pitch);
-      const cardCenter: Vec3 = [
-        cam.target[0] + cardZ2 * cosP * sinY,
-        cam.target[1] + cardZ2 * sinP,
-        cam.target[2] + cardZ2 * cosP * cosY,
-      ];
+      const maxCardW = Math.max(12, fb.width - 4);
+      const maxCardH = Math.max(7, fb.height - 2);
+      const cardW = clamp(
+        Math.floor(fb.width * 0.76),
+        Math.min(34, maxCardW),
+        Math.min(86, maxCardW),
+      );
+      const cardH = clamp(
+        Math.floor(fb.height * 0.78),
+        Math.min(10, maxCardH),
+        Math.min(22, maxCardH),
+      );
+      const cardLeft = Math.floor((fb.width - cardW) * 0.5);
+      const cardTop = Math.floor((fb.height - cardH) * 0.5);
 
-      // Size card cleanly to ~74% width and ~76% height of the viewport at depth 2.3.
-      const projScale = Math.min(fb.width / 2, fb.height) * 0.48 * 2.2;
-      const scaleAtCard = projScale / 2.3;
-      const desiredCols = clamp(Math.floor(fb.width * 0.76), 34, 86);
-      const desiredRows = clamp(Math.floor(fb.height * 0.78), 10, 22);
-      const cardW = desiredCols / Math.max(1, scaleAtCard * 2);
-      const cardH = desiredRows / Math.max(1, scaleAtCard);
-
-      const innerCols = Math.max(20, desiredCols - 6);
-      const innerBodyRows = Math.max(3, desiredRows - 8);
+      const innerCols = Math.max(12, cardW - 4);
+      const innerH = Math.max(2, cardH - 2);
+      const innerBodyRows = Math.max(1, innerH - 5);
       const allLines = buildNodeCardLines(focusedBody, innerCols);
       const maxScroll = Math.max(0, allLines.length - innerBodyRows);
       cardScroll = clamp(cardScroll, 0, maxScroll);
       const visibleLines = allLines.slice(cardScroll);
 
-      const swayYaw = paused ? 0.03 : Math.sin(timeSec * 0.85) * 0.035;
-      const swayRoll = paused ? 0 : Math.sin(timeSec * 0.65) * 0.012;
-      fb.drawCard(
+      fb.drawStaticCard(
         {
-          title: focusedBody.label,
+          title: focusedBody.fullLabel,
           subtitle: focusedBody.subtitle,
           badge:
             focusedBody.kind === "entity"
               ? "ENTITY"
               : (focusedBody.memory?.type ?? "MEM").toUpperCase(),
           lines: visibleLines,
-          footer: `↑/↓ scroll (${cardScroll + 1}/${Math.max(1, allLines.length)}) · ←/→ step · Tab hop · Esc close`,
+          footer: `↑/↓ scroll (${cardScroll + 1}/${Math.max(1, allLines.length)}) · ←/→ step · [/] ±5 · Tab hop · Esc close`,
           accentRgb: focusedBody.rgb,
         },
         {
-          center: cardCenter,
+          left: cardLeft,
+          top: cardTop,
           width: cardW,
           height: cardH,
-          yaw: cam.yaw + swayYaw,
-          pitch: -cam.pitch,
-          roll: swayRoll,
         },
         {
           baseRgb: palette.cardBase,
           borderRgb: palette.cardBorder,
           textRgb: palette.cardText,
           mutedRgb: palette.cardMuted,
-          cornerRadius: 0.08,
         },
+        paused ? 0 : shimmerElapsedSec,
       );
     }
   };
@@ -1090,16 +1168,19 @@ export function createGraphView(
 
       const scopeTag = allScopes ? "scopes:*" : "scopes:default";
       const modeTag = relationsOnly ? "relations-only" : "all-memories";
+      const typeTag = mode !== "galaxy" && typeFilter !== "all" ? `type:${typeFilter}` : "";
       const motionTag = paused ? "paused" : "orbit";
       const activeCluster: AtlasCluster | undefined =
         galaxyScene?.clusters[selectedClusterIndex]?.cluster;
+      const brand = width < 84 ? "CORVUS 3D" : "CORVUS 3D MEMORY GRAPH";
+      const sep = width < 84 ? " · " : "  ·  ";
       const breadcrumb =
         mode === "galaxy"
-          ? "CORVUS 3D MEMORY GRAPH  ·  Galaxy"
+          ? `${brand}${sep}Galaxy`
           : mode === "cluster"
-            ? `CORVUS 3D MEMORY GRAPH  ·  ${activeCluster?.scope ?? "Cluster"}`
-            : `CORVUS 3D MEMORY GRAPH  ·  ${activeCluster?.scope ?? "Cluster"}  ›  Card`;
-      const headerRight = `${scopeTag} · ${modeTag} · ${motionTag}`;
+            ? `${brand}${sep}${activeCluster?.scope ?? "Cluster"}`
+            : `${brand}${sep}${activeCluster?.scope ?? "Cluster"} › Card`;
+      const headerRight = [scopeTag, modeTag, typeTag, motionTag].filter(Boolean).join(" · ");
       const headerLine = formatChromeLine(
         breadcrumb,
         headerRight,
@@ -1114,11 +1195,12 @@ export function createGraphView(
         const fb = new GraphFramebuffer({
           width,
           height: canvasHeight,
-          camera,
+          camera: cameraSpring.current,
           theme,
           bgRgb: palette.bg,
         });
-        fb.drawStarfield(currentMotionTimeSec(), 36);
+        const [loadPrimary, loadSecondary] = eclipseAccentPair(undefined, palette);
+        fb.drawEclipseBackdrop(currentMotionTimeSec(), loadPrimary, loadSecondary);
         fb.drawOrb([0, 0, 0], 0.52, palette.project, 1.0);
         fb.drawRing(
           [0, 0, 0],
@@ -1140,7 +1222,7 @@ export function createGraphView(
         const fb = new GraphFramebuffer({
           width,
           height: canvasHeight,
-          camera,
+          camera: cameraSpring.current,
           theme,
           bgRgb: palette.bg,
         });
@@ -1208,7 +1290,7 @@ export function createGraphView(
       } else if (clusterSystem) {
         const body = clusterSystem.bodies[selectedBodyIndex];
         if (body) {
-          hudLeft = `[${selectedBodyIndex + 1}/${clusterSystem.bodies.length}] ${body.label} (${body.subtitle})`;
+          hudLeft = `[${selectedBodyIndex + 1}/${clusterSystem.bodies.length}] ${body.fullLabel} · ${body.subtitle}`;
         } else {
           hudLeft = `${clusterSystem.cluster.scope}: 0 visible items`;
         }
@@ -1231,8 +1313,8 @@ export function createGraphView(
         mode === "galaxy"
           ? "←/→ circle · ↑/↓ tilt · Enter dive · / filter · g graph · a scopes · Space motion · r reload · Esc/q exit"
           : mode === "cluster"
-            ? "←/→ step · ↑/↓ tilt · Tab hop · Enter card · Backspace galaxy · / filter · g graph · a scopes · Space motion · q exit"
-            : "↑/↓ scroll · ←/→ step · Tab hop · Backspace/Esc back · g graph · a scopes · r reload · q exit";
+            ? "←/→ step · [/] ±5 · ↑/↓ tilt · Tab hop · t type · Enter card · Backspace galaxy · / filter · g graph · Space motion · q exit"
+            : "↑/↓ scroll · ←/→ step · [/] ±5 · Tab hop · t type · Space freeze · Backspace/Esc back · q exit";
       const controlsLine = formatChromeLine(
         controlsText,
         CORVUS_GRAPH_SHORTCUT_LABEL,
@@ -1352,8 +1434,34 @@ export function createGraphView(
         return;
       }
 
-      // `Space` / `m`: pause or resume orbital motion.
+      // `t`: cycle memory type filter across non-empty types in the active scope.
+      if (data === "t" || data === "T") {
+        if (mode !== "galaxy") {
+          cycleTypeFilter();
+          tui.requestRender();
+        }
+        return;
+      }
+
+      // `[` / `]`: fast ±5 orbital ring leaps across large scopes.
+      if (data === "[") {
+        if (mode !== "galaxy") {
+          stepBody(-5);
+          tui.requestRender();
+        }
+        return;
+      }
+      if (data === "]") {
+        if (mode !== "galaxy") {
+          stepBody(5);
+          tui.requestRender();
+        }
+        return;
+      }
+
+      // `Space` / `m`: pause or resume orbital motion and card rim shimmer.
       if (isSpaceOrMotionKey(data)) {
+        advanceSpring();
         if (!paused) {
           pausedAtSec = currentMotionTimeSec();
           paused = true;
@@ -1390,8 +1498,7 @@ export function createGraphView(
           cardScroll = Math.max(0, cardScroll - 1);
         } else {
           userPitch = clamp(userPitch + 0.08, -0.75, 0.85);
-          camera = { ...activeCamera(), pitch: userPitch };
-          transition = null;
+          setCameraTarget({ ...cameraTarget, pitch: userPitch });
         }
         tui.requestRender();
         return;
@@ -1401,8 +1508,7 @@ export function createGraphView(
           cardScroll += 1;
         } else {
           userPitch = clamp(userPitch - 0.08, -0.75, 0.85);
-          camera = { ...activeCamera(), pitch: userPitch };
-          transition = null;
+          setCameraTarget({ ...cameraTarget, pitch: userPitch });
         }
         tui.requestRender();
         return;
@@ -1439,6 +1545,7 @@ export function createGraphView(
       selectedClusterIndex,
       selectedBodyIndex,
       relationsOnly,
+      typeFilter,
       allScopes,
       filterEditing,
       filterQuery,
@@ -1447,6 +1554,7 @@ export function createGraphView(
       errorMessage,
       cardScroll,
       timerActive: timer !== null,
+      timerIntervalMs,
     }),
   };
 }

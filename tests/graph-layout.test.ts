@@ -1,17 +1,26 @@
 import { describe, it } from "bun:test";
 import { strict as assert } from "node:assert";
 import {
+  MAX_CANVAS_LABEL_LEN,
+  MAX_CONSTELLATION_BODIES,
+  MAX_FOCAL_EXPANDED,
   MAX_ORBITING_BODIES,
   type MemoryAtlasResult,
   applyIdleSway,
+  availableTypeFilters,
   bodyPositionAtTime,
   buildClusterSystem,
   buildGalaxyScene,
   buildPalette,
+  computeFocalLens,
+  condenseCanvasLabel,
+  createCameraSpring,
   easeOutCubic,
+  eclipseAccentPair,
   galaxyCameraForCluster,
   interpolateCamera,
   parseMemoryAtlasResult,
+  stepCameraSpring,
 } from "../src/extension/graph-layout.ts";
 
 function sampleAtlas(): MemoryAtlasResult {
@@ -260,15 +269,19 @@ describe("graph-layout galaxy, solar system, filtering, and camera", () => {
     assert.equal(relOnly.edges.length, 2);
   });
 
-  it("caps orbiting bodies at MAX_ORBITING_BODIES and reports hiddenBodyCount", () => {
-    const memories = Array.from({ length: 50 }, (_, idx) => ({
+  it("caps orbiting bodies at MAX_CONSTELLATION_BODIES while keeping MAX_ORBITING_BODIES exported", () => {
+    assert.equal(MAX_ORBITING_BODIES, 36);
+    assert.equal(MAX_CONSTELLATION_BODIES, 96);
+
+    const total = 115;
+    const memories = Array.from({ length: total }, (_, idx) => ({
       memory_id: `m-${idx}`,
       type: idx % 2 === 0 ? "fact" : "decision",
       key: `k-${idx}`,
       content: `Memory item number ${idx}`,
       scope: "big-proj",
       confidence: 0.8,
-      importance: (idx + 1) / 50,
+      importance: (idx + 1) / total,
       trust_level: "agent",
       created_at: "2026-12-01T00:00:00Z",
       is_relation: false,
@@ -286,14 +299,14 @@ describe("graph-layout galaxy, solar system, filtering, and camera", () => {
           scope: "big-proj",
           kind: "project",
           detected: false,
-          memory_count: 50,
+          memory_count: total,
           relation_count: 0,
           entity_count: 0,
         },
       ],
       memories,
       relations: [],
-      total_memories: 50,
+      total_memories: total,
       total_relations: 0,
       limit: 250,
     };
@@ -304,8 +317,236 @@ describe("graph-layout galaxy, solar system, filtering, and camera", () => {
       { relationsOnly: false, filterQuery: "" },
       palette,
     );
-    assert.equal(sys.bodies.length, MAX_ORBITING_BODIES);
-    assert.equal(sys.hiddenBodyCount, 50 - MAX_ORBITING_BODIES);
+    assert.equal(sys.bodies.length, MAX_CONSTELLATION_BODIES);
+    assert.equal(sys.hiddenBodyCount, total - MAX_CONSTELLATION_BODIES);
+  });
+
+  it("computes computeFocalLens on a 60-memory scope expanding focused, 1-hop neighbors, peers, and search hits within cap", () => {
+    const memories = Array.from({ length: 60 }, (_, idx) => ({
+      memory_id: `m-crowd-${idx}`,
+      type: ["decision", "procedure", "fact", "preference"][idx % 4],
+      key: idx % 3 === 0 ? `very-long-memory-key-identifier-${idx}` : null,
+      content: `Always prefer running validation step number ${idx} before merging changes`,
+      scope: "crowded",
+      confidence: 0.85,
+      importance: 0.5 + (idx % 10) * 0.05,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:00:00Z",
+      is_relation: false,
+    }));
+    const relations = [
+      {
+        memory_id: "r-1",
+        subject: "corvus",
+        subject_norm: "corvus",
+        subject_type: "SERVICE",
+        predicate: "queries",
+        object: "mem-bridge",
+        object_norm: "mem-bridge",
+        object_type: "COMPONENT",
+        aliases: [],
+        triple: "(corvus) --[queries]--> (mem-bridge)",
+        content: "corvus queries mem-bridge",
+        scope: "crowded",
+        confidence: 0.9,
+        importance: 0.95,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        memory_id: "r-2",
+        subject: "corvus",
+        subject_norm: "corvus",
+        subject_type: "SERVICE",
+        predicate: "writes",
+        object: "spool-log",
+        object_norm: "spool-log",
+        object_type: "STORAGE",
+        aliases: [],
+        triple: "(corvus) --[writes]--> (spool-log)",
+        content: "corvus writes spool-log",
+        scope: "crowded",
+        confidence: 0.9,
+        importance: 0.9,
+        created_at: "2026-12-01T00:01:00Z",
+      },
+    ];
+    const atlas: MemoryAtlasResult = {
+      degraded: false,
+      retrieval_id: "r-crowd",
+      request_event_id: "e-crowd",
+      strategy: "memory_atlas_v1",
+      project: "crowded",
+      scopes: ["crowded"],
+      detected_stacks: [],
+      clusters: [
+        {
+          scope: "crowded",
+          kind: "project",
+          detected: false,
+          memory_count: 60,
+          relation_count: 2,
+          entity_count: 3,
+        },
+      ],
+      memories,
+      relations,
+      total_memories: 60,
+      total_relations: 2,
+      limit: 250,
+    };
+
+    const palette = buildPalette({ dark: true });
+    const sys = buildClusterSystem(
+      atlas,
+      atlas.clusters[0],
+      { relationsOnly: false, filterQuery: "" },
+      palette,
+    );
+    assert.equal(sys.bodies.length, 63);
+    assert.equal(sys.hiddenBodyCount, 0);
+
+    // Focus on `corvus` entity -> expands corvus + 2 direct neighbors + 6 nearest peers = 9 (<= 12).
+    const corvusIdx = sys.bodies.findIndex((b) => b.id === "entity:corvus");
+    assert.ok(corvusIdx >= 0);
+    const lens = computeFocalLens(sys, corvusIdx, "");
+    assert.equal(lens.focusedId, "entity:corvus");
+    assert.ok(lens.expandedIds.has("entity:corvus"));
+    assert.ok(lens.neighborIds.has("entity:mem-bridge"));
+    assert.ok(lens.neighborIds.has("entity:spool-log"));
+    assert.ok(lens.expandedIds.has("entity:mem-bridge"));
+    assert.ok(lens.expandedIds.has("entity:spool-log"));
+    assert.equal(lens.expandedIds.size, 9);
+    assert.ok(lens.expandedIds.size <= MAX_FOCAL_EXPANDED);
+
+    // Explicit search hit enters expandedIds while staying within MAX_FOCAL_EXPANDED.
+    const searched = buildClusterSystem(
+      atlas,
+      atlas.clusters[0],
+      { relationsOnly: false, filterQuery: "identifier-57" },
+      palette,
+    );
+    const searchLens = computeFocalLens(searched, 0, "identifier-57");
+    assert.ok(searchLens.expandedIds.has("mem:m-crowd-57"));
+    assert.ok(searchLens.expandedIds.size <= MAX_FOCAL_EXPANDED);
+  });
+
+  it("discovers availableTypeFilters without empty types and filters buildClusterSystem by typeFilter", () => {
+    const atlas = sampleAtlas();
+    const palette = buildPalette({ dark: true });
+    const corvusCluster = atlas.clusters.find((c) => c.scope === "corvus");
+    assert.ok(corvusCluster);
+
+    const availAll = availableTypeFilters(atlas, corvusCluster, false);
+    assert.deepEqual(availAll, ["all", "entity", "decision", "procedure"]);
+
+    const availRelOnly = availableTypeFilters(atlas, corvusCluster, true);
+    assert.deepEqual(availRelOnly, ["all", "entity"]);
+
+    const decisionsOnly = buildClusterSystem(
+      atlas,
+      corvusCluster,
+      { relationsOnly: false, filterQuery: "", typeFilter: "decision" },
+      palette,
+    );
+    assert.equal(decisionsOnly.bodies.length, 1);
+    assert.equal(decisionsOnly.bodies[0].memory?.type, "decision");
+    assert.equal(decisionsOnly.edges.length, 0);
+
+    const entitiesOnly = buildClusterSystem(
+      atlas,
+      corvusCluster,
+      { relationsOnly: false, filterQuery: "", typeFilter: "entity" },
+      palette,
+    );
+    assert.equal(entitiesOnly.bodies.length, 3);
+    assert.ok(entitiesOnly.bodies.every((b) => b.kind === "entity"));
+    assert.equal(entitiesOnly.edges.length, 2);
+  });
+
+  it("condenses on-canvas labels to <= 14 chars while preserving fullLabel for HUD and NodeCard", () => {
+    assert.equal(condenseCanvasLabel("corvus"), "corvus");
+    const prose = condenseCanvasLabel("Always prefer running bun run ci before committing");
+    assert.ok(prose.length <= MAX_CANVAS_LABEL_LEN, `got ${prose.length}: ${prose}`);
+    assert.ok(!prose.toLowerCase().startsWith("always "), `should trim leading filler: ${prose}`);
+
+    const longSlug = condenseCanvasLabel("super-long-service-component-identifier");
+    assert.ok(longSlug.length <= MAX_CANVAS_LABEL_LEN);
+    assert.ok(longSlug.endsWith(".."));
+
+    const atlas = sampleAtlas();
+    const palette = buildPalette({ dark: true });
+    const corvusCluster = atlas.clusters.find((c) => c.scope === "corvus");
+    assert.ok(corvusCluster);
+    const sys = buildClusterSystem(
+      atlas,
+      corvusCluster,
+      { relationsOnly: false, filterQuery: "" },
+      palette,
+    );
+    for (const body of sys.bodies) {
+      assert.ok(body.label.length <= MAX_CANVAS_LABEL_LEN, `label too long: ${body.label}`);
+      assert.ok(body.fullLabel.length >= body.label.replace(/\.\.$/, "").length);
+    }
+    const procBody = sys.bodies.find((b) => b.memory?.memory_id === "m-proc-1");
+    assert.ok(procBody);
+    assert.equal(procBody.fullLabel, "Run bun run ci before committing");
+    assert.ok(procBody.label.length <= MAX_CANVAS_LABEL_LEN);
+  });
+
+  it("converges stepCameraSpring smoothly along shortest angular arc and preserves velocity on redirect", () => {
+    const start = {
+      yaw: 0.12,
+      pitch: 0.25,
+      zoom: 1,
+      distance: 7,
+      target: [0, 0, 0] as const,
+    };
+    const targetA = {
+      yaw: Math.PI * 2 - 0.12,
+      pitch: 0.35,
+      zoom: 1.25,
+      distance: 5.8,
+      target: [1.0, 0.2, -0.5] as const,
+    };
+    let spring = createCameraSpring(start);
+    spring = stepCameraSpring(spring, targetA, 0.033);
+    assert.equal(spring.settled, false);
+    // Shortest arc from +0.12 to -0.12 stays near 0, never swinging through PI.
+    assert.ok(Math.abs(Math.sin(spring.current.yaw)) < 0.15);
+    assert.ok(Math.abs(spring.velocity.yaw) > 0);
+
+    // Mid-flight redirect retains non-zero velocity without snapping.
+    const targetB = { ...targetA, yaw: -0.6 };
+    const redirected = stepCameraSpring(spring, targetB, 0.033);
+    assert.equal(redirected.settled, false);
+    assert.ok(Math.abs(redirected.velocity.yaw) > 0);
+
+    // Advance until settled.
+    let s = redirected;
+    for (let i = 0; i < 45; i += 1) {
+      s = stepCameraSpring(s, targetB, 0.033);
+    }
+    assert.equal(s.settled, true);
+    assert.ok(Math.abs(s.current.pitch - targetB.pitch) < 1e-3);
+    assert.ok(Math.abs(s.current.distance - targetB.distance) < 1e-3);
+
+    // Eclipse accent pairs remain balanced across dark and light palettes.
+    const darkPal = buildPalette({ dark: true });
+    const lightPal = buildPalette({ dark: false });
+    const [p1, p2] = eclipseAccentPair(
+      {
+        scope: "global",
+        kind: "global",
+        detected: false,
+        memory_count: 1,
+        relation_count: 0,
+        entity_count: 0,
+      },
+      darkPal,
+    );
+    assert.notDeepEqual(p1, p2);
+    const [l1, l2] = eclipseAccentPair(undefined, lightPal);
+    assert.notDeepEqual(l1, l2);
   });
 
   it("matches filters across scopes, entity aliases, predicates, and memory content", () => {

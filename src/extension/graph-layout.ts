@@ -104,10 +104,36 @@ export interface GalaxyScene {
 
 export type OrbitBodyKind = "entity" | "memory";
 
+export type MemoryTypeFilter =
+  | "all"
+  | "entity"
+  | "decision"
+  | "procedure"
+  | "fact"
+  | "preference"
+  | "observation";
+
+export const MEMORY_TYPE_FILTERS: readonly MemoryTypeFilter[] = [
+  "all",
+  "entity",
+  "decision",
+  "procedure",
+  "fact",
+  "preference",
+  "observation",
+];
+
+export interface FocalLens {
+  expandedIds: ReadonlySet<string>;
+  neighborIds: ReadonlySet<string>;
+  focusedId: string | null;
+}
+
 export interface OrbitBody {
   id: string;
   kind: OrbitBodyKind;
   label: string;
+  fullLabel: string;
   subtitle: string;
   scope: string;
   orbitRing: number;
@@ -152,6 +178,7 @@ export interface ClusterSystemScene {
 export interface GraphFilterOptions {
   relationsOnly: boolean;
   filterQuery: string;
+  typeFilter?: MemoryTypeFilter;
 }
 
 export interface CameraTransition {
@@ -161,7 +188,22 @@ export interface CameraTransition {
   durationMs: number;
 }
 
+export interface CameraSpringState {
+  current: Camera3D;
+  velocity: {
+    yaw: number;
+    pitch: number;
+    zoom: number;
+    distance: number;
+    target: [number, number, number];
+  };
+  settled: boolean;
+}
+
 export const MAX_ORBITING_BODIES = 36;
+export const MAX_CONSTELLATION_BODIES = 96;
+export const MAX_FOCAL_EXPANDED = 12;
+export const MAX_CANVAS_LABEL_LEN = 14;
 export const TRANSITION_CLUSTER_MS = 320;
 export const TRANSITION_DIVE_MS = 480;
 export const TRANSITION_FOCUS_MS = 260;
@@ -189,6 +231,109 @@ export function interpolateCamera(from: Camera3D, to: Camera3D, t: number): Came
       lerp(from.target[1], to.target[1], k),
       lerp(from.target[2], to.target[2], k),
     ],
+  };
+}
+
+function stepDampedChannel(
+  displacement: number,
+  velocity: number,
+  omega: number,
+  dt: number,
+): readonly [number, number] {
+  const exp = Math.exp(-omega * dt);
+  const temp = (velocity + omega * displacement) * dt;
+  const nextVel = (velocity - omega * temp) * exp;
+  const nextDisp = (displacement + temp) * exp;
+  return [nextDisp, nextVel];
+}
+
+export function createCameraSpring(initial: Camera3D): CameraSpringState {
+  return {
+    current: {
+      yaw: initial.yaw,
+      pitch: initial.pitch,
+      zoom: initial.zoom,
+      distance: initial.distance,
+      target: [initial.target[0], initial.target[1], initial.target[2]],
+    },
+    velocity: {
+      yaw: 0,
+      pitch: 0,
+      zoom: 0,
+      distance: 0,
+      target: [0, 0, 0],
+    },
+    settled: true,
+  };
+}
+
+/**
+ * Exact critically-damped spring integration along the shortest angular arc for yaw.
+ * Preserves momentum across rapid target changes without overshoot or velocity snaps.
+ */
+export function stepCameraSpring(
+  state: CameraSpringState,
+  target: Camera3D,
+  dtSec: number,
+  omega = 13.5,
+): CameraSpringState {
+  const dt = clamp(dtSec, 0, 5);
+  const dxYaw = -shortestAngleDelta(state.current.yaw, target.yaw);
+  const dxPitch = state.current.pitch - target.pitch;
+  const dxZoom = state.current.zoom - target.zoom;
+  const dxDist = state.current.distance - target.distance;
+  const dxTx = state.current.target[0] - target.target[0];
+  const dxTy = state.current.target[1] - target.target[1];
+  const dxTz = state.current.target[2] - target.target[2];
+
+  const [nyd, nyv] = stepDampedChannel(dxYaw, state.velocity.yaw, omega, dt);
+  const [npd, npv] = stepDampedChannel(dxPitch, state.velocity.pitch, omega, dt);
+  const [nzd, nzv] = stepDampedChannel(dxZoom, state.velocity.zoom, omega, dt);
+  const [ndd, ndv] = stepDampedChannel(dxDist, state.velocity.distance, omega, dt);
+  const [ntxd, ntxv] = stepDampedChannel(dxTx, state.velocity.target[0], omega, dt);
+  const [ntyd, ntyv] = stepDampedChannel(dxTy, state.velocity.target[1], omega, dt);
+  const [ntzd, ntzv] = stepDampedChannel(dxTz, state.velocity.target[2], omega, dt);
+
+  const posErr = Math.max(
+    Math.abs(nyd),
+    Math.abs(npd),
+    Math.abs(nzd),
+    Math.abs(ndd),
+    Math.abs(ntxd),
+    Math.abs(ntyd),
+    Math.abs(ntzd),
+  );
+  const velErr = Math.max(
+    Math.abs(nyv),
+    Math.abs(npv),
+    Math.abs(nzv),
+    Math.abs(ndv),
+    Math.abs(ntxv),
+    Math.abs(ntyv),
+    Math.abs(ntzv),
+  );
+
+  if (posErr < 1e-3 && velErr < 2e-3) {
+    return createCameraSpring(target);
+  }
+
+  const rawYaw = target.yaw + nyd;
+  return {
+    current: {
+      yaw: Math.atan2(Math.sin(rawYaw), Math.cos(rawYaw)),
+      pitch: clamp(target.pitch + npd, -0.85, 0.85),
+      zoom: Math.max(0.25, target.zoom + nzd),
+      distance: Math.max(1.2, target.distance + ndd),
+      target: [target.target[0] + ntxd, target.target[1] + ntyd, target.target[2] + ntzd],
+    },
+    velocity: {
+      yaw: nyv,
+      pitch: npv,
+      zoom: nzv,
+      distance: ndv,
+      target: [ntxv, ntyv, ntzv],
+    },
+    settled: false,
   };
 }
 
@@ -287,6 +432,57 @@ export function clusterColor(cluster: AtlasCluster, palette: GraphPalette): Rgb 
 
 export function memoryTypeColor(type: string, palette: GraphPalette): Rgb {
   return palette.memoryTypes[type.toLowerCase()] ?? palette.memoryTypes.fact;
+}
+
+/**
+ * Companion chromatic gradient pair for the eclipse backdrop anchored to the active scope kind:
+ * emerald -> cyan (project), cyan -> indigo (stack), amber -> magenta (global), violet -> cyan (other).
+ */
+export function eclipseAccentPair(
+  cluster: AtlasCluster | undefined,
+  palette: GraphPalette,
+): readonly [Rgb, Rgb] {
+  const dark = palette.bg[0] < 128;
+  if (!cluster || cluster.kind === "project") {
+    return [palette.project, dark ? [64, 212, 238] : [20, 146, 176]];
+  }
+  if (cluster.kind === "stack") {
+    const primary = cluster.detected ? palette.detectedStack : palette.inactiveStack;
+    return [primary, dark ? [118, 122, 246] : [86, 82, 186]];
+  }
+  if (cluster.kind === "global") {
+    return [palette.global, dark ? [226, 98, 196] : [172, 54, 142]];
+  }
+  return [palette.other, dark ? [76, 214, 224] : [30, 138, 162]];
+}
+
+/**
+ * Return non-empty type filters available in `cluster` so `t` cycling never lands on empty types.
+ */
+export function availableTypeFilters(
+  atlas: MemoryAtlasResult,
+  cluster: AtlasCluster,
+  relationsOnly: boolean,
+): MemoryTypeFilter[] {
+  const available: MemoryTypeFilter[] = ["all"];
+  const hasEntities = atlas.relations.some((r) => r.scope === cluster.scope);
+  if (hasEntities) {
+    available.push("entity");
+  }
+  if (!relationsOnly) {
+    const present = new Set<string>();
+    for (const mem of atlas.memories) {
+      if (mem.scope === cluster.scope && !mem.is_relation) {
+        present.add(mem.type.toLowerCase());
+      }
+    }
+    for (const candidate of MEMORY_TYPE_FILTERS) {
+      if (candidate !== "all" && candidate !== "entity" && present.has(candidate)) {
+        available.push(candidate);
+      }
+    }
+  }
+  return available;
 }
 
 export function sortClustersCanonically(
@@ -476,10 +672,19 @@ export function buildClusterSystem(
   palette: GraphPalette,
 ): ClusterSystemScene {
   const needle = normalizeNeedle(filter.filterQuery);
-  const scopeRels = atlas.relations.filter((r) => r.scope === cluster.scope);
-  const scopeNonRelMems = filter.relationsOnly
-    ? []
-    : atlas.memories.filter((m) => m.scope === cluster.scope && !m.is_relation);
+  const typeFilter: MemoryTypeFilter = filter.typeFilter ?? "all";
+  const includeEntities = typeFilter === "all" || typeFilter === "entity";
+  const includeMemories = !filter.relationsOnly && typeFilter !== "entity";
+
+  const scopeRels = includeEntities ? atlas.relations.filter((r) => r.scope === cluster.scope) : [];
+  const scopeNonRelMems = includeMemories
+    ? atlas.memories.filter(
+        (m) =>
+          m.scope === cluster.scope &&
+          !m.is_relation &&
+          (typeFilter === "all" || m.type.toLowerCase() === typeFilter),
+      )
+    : [];
 
   // Deduplicate canonical graph entities by normalized name.
   const entityMap = new Map<string, EntityAccumulator>();
@@ -562,16 +767,16 @@ export function buildClusterSystem(
     return (b.mem.created_at ?? "").localeCompare(a.mem.created_at ?? "");
   });
 
-  // Allocate cap across entities (inner orbits) and memories (outer orbits).
+  // Allocate constellation cap across entities (inner orbits) and memories (outer orbits).
   const totalCandidates = allEntities.length + rankedMemories.length;
   let entityCap = allEntities.length;
   let memoryCap = rankedMemories.length;
-  if (totalCandidates > MAX_ORBITING_BODIES) {
+  if (totalCandidates > MAX_CONSTELLATION_BODIES) {
     entityCap = Math.min(
       allEntities.length,
-      Math.max(18, MAX_ORBITING_BODIES - rankedMemories.length),
+      Math.max(24, MAX_CONSTELLATION_BODIES - rankedMemories.length),
     );
-    memoryCap = Math.min(rankedMemories.length, MAX_ORBITING_BODIES - entityCap);
+    memoryCap = Math.min(rankedMemories.length, MAX_CONSTELLATION_BODIES - entityCap);
   }
 
   const keptEntities = allEntities.slice(0, entityCap);
@@ -690,7 +895,8 @@ export function buildClusterSystem(
     bodies.push({
       id: `entity:${ent.norm}`,
       kind: "entity",
-      label: ent.label,
+      label: condenseCanvasLabel(ent.label, "entity"),
+      fullLabel: ent.label,
       subtitle: ent.entityType
         ? `${ent.entityType} · ${ent.mentionCount} rels`
         : `entity · ${ent.mentionCount} rels`,
@@ -712,45 +918,74 @@ export function buildClusterSystem(
     });
   }
 
-  // Outer concentric rings for non-graph memories.
-  const outerRingRadii = [3.15, 3.85, 4.55];
+  // Outer concentric rings for non-graph memories, proportionally balanced across up to 4 rings.
+  const outerRingRadii = [3.1, 3.8, 4.5, 5.2];
   const usedRings = new Set<number>();
   if (keptEntities.length > 0) {
     usedRings.add(2.0);
   }
 
-  const perRingCap = 12;
-  keptMemories.forEach(({ mem, matched }, idx) => {
-    const ringIdx = Math.min(outerRingRadii.length - 1, Math.floor(idx / perRingCap));
-    const ringCount = Math.min(perRingCap, keptMemories.length - ringIdx * perRingCap);
-    const posInRing = idx - ringIdx * perRingCap;
+  const numOuterRings =
+    keptMemories.length <= 12
+      ? 1
+      : keptMemories.length <= 28
+        ? 2
+        : keptMemories.length <= 54
+          ? 3
+          : 4;
+  const ringWeights = [1.0, 1.24, 1.48, 1.72].slice(0, numOuterRings);
+  const weightSum = ringWeights.reduce((acc, w) => acc + w, 0);
+  const ringCounts: number[] = [];
+  let assigned = 0;
+  for (let r = 0; r < numOuterRings; r += 1) {
+    const count =
+      r === numOuterRings - 1
+        ? keptMemories.length - assigned
+        : Math.max(1, Math.round((keptMemories.length * ringWeights[r]) / weightSum));
+    ringCounts.push(Math.max(0, Math.min(count, keptMemories.length - assigned)));
+    assigned += ringCounts[r];
+  }
+
+  let memIdx = 0;
+  for (let ringIdx = 0; ringIdx < ringCounts.length; ringIdx += 1) {
+    const ringCount = ringCounts[ringIdx];
+    if (ringCount <= 0) {
+      continue;
+    }
     const orbitR = outerRingRadii[ringIdx];
     usedRings.add(orbitR);
 
-    const theta = (posInRing / Math.max(1, ringCount)) * Math.PI * 2 + ringIdx * 0.55;
-    const y = Math.sin(theta * 2 + ringIdx) * 0.18;
-    const size = clamp(0.14 + mem.importance * 0.14, 0.14, 0.29);
-    const shortTitle = condenseMemoryLabel(mem);
+    for (let posInRing = 0; posInRing < ringCount; posInRing += 1) {
+      const { mem, matched } = keptMemories[memIdx];
+      memIdx += 1;
 
-    bodies.push({
-      id: `mem:${mem.memory_id}`,
-      kind: "memory",
-      label: shortTitle,
-      subtitle: `${mem.type} · imp ${mem.importance.toFixed(2)}`,
-      scope: cluster.scope,
-      orbitRing: ringIdx + 1,
-      orbitRadius: orbitR,
-      orbitSpeed: (ringIdx % 2 === 0 ? 1 : -1) * (0.042 - ringIdx * 0.008),
-      basePosition: [Math.sin(theta) * orbitR, y, Math.cos(theta) * orbitR],
-      radius: size,
-      rgb: memoryTypeColor(mem.type, palette),
-      glow: needle && !matched ? 0.08 : 0.45 + mem.importance * 0.35,
-      importance: mem.importance,
-      mentionCount: 0,
-      matched,
-      memory: mem,
-    });
-  });
+      const theta = (posInRing / Math.max(1, ringCount)) * Math.PI * 2 + ringIdx * 0.55;
+      const y = Math.sin(theta * 2 + ringIdx) * 0.18;
+      const size = clamp(0.14 + mem.importance * 0.14, 0.14, 0.29);
+      const fullTitle = condenseFullMemoryLabel(mem);
+      const shortTitle = condenseCanvasLabel(mem.key?.trim() || mem.content, mem.type);
+
+      bodies.push({
+        id: `mem:${mem.memory_id}`,
+        kind: "memory",
+        label: shortTitle,
+        fullLabel: fullTitle,
+        subtitle: `${mem.type} · imp ${mem.importance.toFixed(2)}`,
+        scope: cluster.scope,
+        orbitRing: ringIdx + 1,
+        orbitRadius: orbitR,
+        orbitSpeed: (ringIdx % 2 === 0 ? 1 : -1) * Math.max(0.016, 0.042 - ringIdx * 0.007),
+        basePosition: [Math.sin(theta) * orbitR, y, Math.cos(theta) * orbitR],
+        radius: size,
+        rgb: memoryTypeColor(mem.type, palette),
+        glow: needle && !matched ? 0.08 : 0.45 + mem.importance * 0.35,
+        importance: mem.importance,
+        mentionCount: 0,
+        matched,
+        memory: mem,
+      });
+    }
+  }
 
   // Sort bodies around the sun by azimuth so Left/Right stepping feels spatially clockwise.
   bodies.sort((a, b) => {
@@ -805,16 +1040,153 @@ export function bodyPositionAtTime(body: OrbitBody, timeSec: number, driftEnable
   return [x * cos - z * sin, y, x * sin + z * cos];
 }
 
-function condenseMemoryLabel(mem: AtlasMemory): string {
+const LEADING_PROSE_STOP =
+  /^(?:the|a|an|always|never|prefer|use|using|run|running|keep|avoid|ensure|make|do not|don't|should|must|we|i)\s+/i;
+
+/**
+ * Compact on-canvas label (`<= 14` chars) with smart prose/slug trimming.
+ */
+export function condenseCanvasLabel(
+  raw: string,
+  fallback = "item",
+  maxLen = MAX_CANVAS_LABEL_LEN,
+): string {
+  const cap = Math.max(4, Math.floor(maxLen));
+  let s = raw.replace(/\s+/g, " ").trim();
+  if (!s) {
+    return fallback.slice(0, cap);
+  }
+  if (s.length <= cap) {
+    return s;
+  }
+
+  // Strip up to two leading articles/verbs when condensing raw prose without a slug key.
+  if (s.includes(" ")) {
+    for (let pass = 0; pass < 2; pass += 1) {
+      const stripped = s.replace(LEADING_PROSE_STOP, "").trim();
+      if (stripped.length >= 4 && stripped.length < s.length) {
+        s = stripped;
+        if (s.length <= cap) {
+          return s;
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  const cutBudget = cap - 2;
+  if (s.includes(" ")) {
+    const wordEnd = s.lastIndexOf(" ", cutBudget);
+    if (wordEnd >= Math.floor(cap * 0.5)) {
+      return `${s.slice(0, wordEnd).trimEnd()}..`;
+    }
+  }
+  return `${s.slice(0, cutBudget).trimEnd()}..`;
+}
+
+function condenseFullMemoryLabel(mem: AtlasMemory): string {
   if (mem.key?.trim()) {
-    const k = mem.key.trim();
-    return k.length > 22 ? `${k.slice(0, 20)}..` : k;
+    return mem.key.trim();
   }
   const flat = mem.content.replace(/\s+/g, " ").trim();
-  if (flat.length <= 22) {
-    return flat || mem.type;
+  if (!flat) {
+    return mem.type;
   }
-  return `${flat.slice(0, 20)}..`;
+  return flat.length > 76 ? `${flat.slice(0, 73)}...` : flat;
+}
+
+/**
+ * Focal neighborhood lens for decluttering large scopes:
+ * expands the focused body, direct 1-hop relation neighbors, explicit `/` search hits,
+ * and up to 6 nearest orbital peers (capped at `MAX_FOCAL_EXPANDED` = 12 full orbs).
+ * All other bodies collapse into lightweight orbital stipple points.
+ */
+export function computeFocalLens(
+  system: ClusterSystemScene,
+  selectedIndex: number,
+  filterQuery = "",
+): FocalLens {
+  const count = system.bodies.length;
+  if (count === 0) {
+    return {
+      expandedIds: new Set<string>(),
+      neighborIds: new Set<string>(),
+      focusedId: null,
+    };
+  }
+
+  const idx = clamp(selectedIndex, 0, count - 1);
+  const focused = system.bodies[idx];
+  const focusedId = focused.id;
+  const expanded = new Set<string>([focusedId]);
+  const neighbors = new Set<string>();
+
+  for (const edge of system.edges) {
+    if (edge.sourceId === focusedId && edge.targetId !== focusedId) {
+      neighbors.add(edge.targetId);
+    } else if (edge.targetId === focusedId && edge.sourceId !== focusedId) {
+      neighbors.add(edge.sourceId);
+    }
+  }
+
+  // Prioritize higher-mention / higher-importance 1-hop neighbors if there are many.
+  const neighborBodies = system.bodies
+    .filter((b) => neighbors.has(b.id))
+    .sort((a, b) => {
+      if (b.mentionCount !== a.mentionCount) {
+        return b.mentionCount - a.mentionCount;
+      }
+      return b.importance - a.importance;
+    });
+  for (const nb of neighborBodies) {
+    if (expanded.size >= MAX_FOCAL_EXPANDED) {
+      break;
+    }
+    expanded.add(nb.id);
+  }
+
+  // Include explicit `/` search hits as expanded orbs.
+  if (filterQuery.trim().length > 0) {
+    for (const body of system.bodies) {
+      if (expanded.size >= MAX_FOCAL_EXPANDED) {
+        break;
+      }
+      if (body.matched) {
+        expanded.add(body.id);
+      }
+    }
+  }
+
+  // Add up to 6 nearest orbital peers by circular index proximity around the ring.
+  let peersAdded = 0;
+  for (
+    let offset = 1;
+    offset < count && peersAdded < 6 && expanded.size < MAX_FOCAL_EXPANDED;
+    offset += 1
+  ) {
+    const rightIdx = (idx + offset) % count;
+    const rightId = system.bodies[rightIdx].id;
+    if (!expanded.has(rightId)) {
+      expanded.add(rightId);
+      peersAdded += 1;
+    }
+    if (peersAdded >= 6 || expanded.size >= MAX_FOCAL_EXPANDED) {
+      break;
+    }
+    const leftIdx = (idx - offset + count) % count;
+    const leftId = system.bodies[leftIdx].id;
+    if (!expanded.has(leftId)) {
+      expanded.add(leftId);
+      peersAdded += 1;
+    }
+  }
+
+  return {
+    expandedIds: expanded,
+    neighborIds: neighbors,
+    focusedId,
+  };
 }
 
 export function galaxyCameraForCluster(
@@ -842,7 +1214,7 @@ export function clusterSystemCamera(system: ClusterSystemScene, pitch = 0.36, ya
     yaw,
     pitch,
     zoom: 1,
-    distance: clamp(maxRing * 1.52 + 1.85, 5.0, 9.8),
+    distance: clamp(maxRing * 1.48 + 1.85, 5.0, 10.6),
     target: [0, 0, 0],
   };
 }
