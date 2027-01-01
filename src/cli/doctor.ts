@@ -393,7 +393,7 @@ function checkLedger(
   };
 }
 
-function isMissingServiceSubcommand(res: CommandResult): boolean {
+export function isMissingServiceSubcommand(res: CommandResult): boolean {
   const combined = `${res.stderr}\n${res.stdout}`;
   if (
     /no such command['"` ]+service|unknown command['"` ]+service|invalid choice.*service/i.test(

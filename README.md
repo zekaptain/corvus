@@ -48,9 +48,35 @@ bun test
 bun run ci
 ```
 
+## Quick setup
+
+Run the guided, idempotent setup flow (defaults to `--preset full`):
+
+```sh
+bun run src/cli/index.ts setup
+```
+
+Pass `--yes` (`-y`) to auto-accept recommended actions non-interactively, or `--dry-run` to preview
+planned actions without changing your system. When `gum` (`charmbracelet/gum`) is on `PATH` in an
+interactive terminal, `corvus setup` uses it for styled prompts and spinners; otherwise it falls
+back to built-in zero-dependency TTY prompts.
+
+`corvus setup` runs six idempotent steps:
+1. Checks that `omp` is installed on `PATH` (prints install instructions and exits before making changes if missing).
+2. Locates `mem` (via `--mem`, `config.json`, `PATH`, `~/.local/bin/mem`, or Homebrew bin directories), offering to bootstrap `uv` and run `uv tool install agent-memory` if absent.
+3. Initializes the ledger with `mem init` when `<home>/memory.duckdb` does not exist.
+4. Installs and starts the OS background service (`mem service install` / `mem service start`) when supported by `mem`, then verifies reachability with `mem smoke --live` (gracefully warns on older `mem` versions without `mem service`).
+5. Detects sibling legacy `agent-memory` extensions, offering to remove unmodified installs via `mem extension uninstall --dir <dir>` and refusing to remove modified or foreign directories.
+6. Installs or updates Corvus with `--preset full` (overridable via `--preset` and `--[no-]*` flags) and prints a concise doctor summary.
+
 ## CLI usage
 
 ```sh
+bun run src/cli/index.ts setup [--yes|-y] [--dry-run] [--preset full|capture-only] \
+  [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only] \
+  [--[no-]session-start-injection] [--session-start-max-chars N] [--session-start-max-items N] [--session-start-timeout-ms N] \
+  [--[no-]per-turn-recall] [--per-turn-recall-max-chars N] [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N] \
+  [--[no-]auto-capture]
 bun run src/cli/index.ts install [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only] \
   [--preset full|capture-only] \
   [--[no-]session-start-injection] [--session-start-max-chars N] [--session-start-max-items N] [--session-start-timeout-ms N] \
@@ -61,10 +87,11 @@ bun run src/cli/index.ts doctor [--dir PATH] [--mem PATH] [--home PATH] [--port 
 bun run src/cli/index.ts uninstall [--dir PATH]
 ```
 
-Presets on `corvus install` (and `corvus status` comparison):
+Presets:
 - `--preset full` enables `sessionStartInjection`, `perTurnRecall`, and `autoCapture`.
 - `--preset capture-only` disables all three.
-- Omitting `--preset` on `corvus install` keeps the existing all-off defaults.
+- `corvus setup` defaults to `--preset full`.
+- `corvus install` keeps its existing all-off defaults when `--preset` is omitted.
 - Explicit `--[no-]*` flags always override `--preset` regardless of argument order.
 
 `corvus doctor` checks `omp`, `mem`, ledger initialization, DuckDB extensions (`fts`, `quack`),
