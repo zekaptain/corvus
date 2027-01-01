@@ -15,6 +15,7 @@ import {
   MANAGED_EXTENSION_DIR_NAME,
   OWNER_MARKER,
 } from "../constants.ts";
+import { type DoctorCheckStatus, type DoctorDeps, type DoctorReport, runDoctor } from "./doctor.ts";
 import {
   type AutoCaptureStatus,
   type ExtensionTargetOptions,
@@ -25,6 +26,7 @@ import {
   type StatusResult,
   type UninstallResult,
   installExtension,
+  resolvePreset,
   statusExtension,
   uninstallExtension,
 } from "./installer.ts";
@@ -47,6 +49,7 @@ const VALUE_FLAGS = new Set([
   "--mem",
   "--home",
   "--port",
+  "--preset",
   "--session-start-max-chars",
   "--session-start-max-items",
   "--session-start-timeout-ms",
@@ -55,23 +58,28 @@ const VALUE_FLAGS = new Set([
   "--per-turn-recall-timeout-ms",
 ]);
 
+const DOCTOR_ALLOWED_FLAGS = new Set(["--dir", "--mem", "--home", "--port", "--json"]);
+
 function usageText(): string {
   return [
     `corvus ${CORVUS_VERSION} - manage the corvus omp extension`,
     "",
     "Usage:",
     "  corvus install   [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
+    "                   [--preset full|capture-only]",
     "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
     "                   [--session-start-max-items N] [--session-start-timeout-ms N]",
     "                   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N]",
     "                   [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N]",
     "                   [--[no-]auto-capture]",
     "  corvus status    [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
+    "                   [--preset full|capture-only]",
     "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
     "                   [--session-start-max-items N] [--session-start-timeout-ms N]",
     "                   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N]",
     "                   [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N]",
     "                   [--[no-]auto-capture] [--json]",
+    "  corvus doctor    [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--json]",
     "  corvus uninstall [--dir PATH]",
     "",
     "Options:",
@@ -81,6 +89,8 @@ function usageText(): string {
     "  --home PATH                    agent-memory data directory (default: $AGENT_MEMORY_HOME or ~/.agent-memory)",
     "  --port PORT                    agent-memory Quack port (default: $AGENT_MEMORY_PORT or 9494)",
     "  --spool-only                   write capture records directly to the spool",
+    "  --preset NAME                  preset configuration: full (all on) or capture-only (all off);",
+    "                                 explicit --[no-]* flags override the preset in any order",
     "  --session-start-injection      enable opt-in session-start memory injection (default: off)",
     "  --no-session-start-injection   disable session-start memory injection",
     `  --session-start-max-chars N    max characters for injected block (default: ${DEFAULT_SESSION_START_MAX_CHARS})`,
@@ -93,7 +103,7 @@ function usageText(): string {
     `  --per-turn-recall-timeout-ms N bridge timeout in ms for per-turn recall (default: ${DEFAULT_PER_TURN_RECALL_TIMEOUT_MS})`,
     "  --auto-capture                 enable non-blocking background memory capture (default: off)",
     "  --no-auto-capture              disable non-blocking background memory capture",
-    "  --json                         output status as JSON (with `corvus status`)",
+    "  --json                         output JSON (with `corvus status` or `corvus doctor`)",
     "  -h, --help                     show this help and exit",
     "  -v, --version                  show version and exit",
   ].join("\n");
@@ -189,6 +199,9 @@ function parseFlags(args: string[]): ParsedFlags {
         break;
       case "--port":
         options.port = parsePort(value);
+        break;
+      case "--preset":
+        options.preset = resolvePreset(value);
         break;
       case "--session-start-max-chars":
         options.sessionStartMaxChars = parsePositiveInt(value, flag);
@@ -305,6 +318,37 @@ function renderStatusResult(result: StatusResult, asJson: boolean, io: CliIO): v
   }
 }
 
+function formatDoctorStatusBadge(status: DoctorCheckStatus): string {
+  switch (status) {
+    case "pass":
+      return "[PASS]";
+    case "warn":
+      return "[WARN]";
+    case "fail":
+      return "[FAIL]";
+  }
+}
+
+function renderDoctorReport(report: DoctorReport, asJson: boolean, io: CliIO): void {
+  if (asJson) {
+    io.stdout(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  io.stdout("corvus doctor");
+  io.stdout("");
+  for (const check of report.checks) {
+    io.stdout(`${formatDoctorStatusBadge(check.status)} ${check.name}: ${check.detail}`);
+    if (check.status !== "pass" && check.remediation) {
+      io.stdout(`       fix: ${check.remediation}`);
+    }
+  }
+  io.stdout("");
+  const { pass, warn, fail } = report.summary;
+  const warnLabel = warn === 1 ? "warning" : "warnings";
+  io.stdout(`Summary: ${pass} passed, ${warn} ${warnLabel}, ${fail} failed`);
+}
+
 function renderUninstallResult(result: UninstallResult, io: CliIO): void {
   if (!result.removed) {
     io.stdout(`${result.target} is not installed; nothing to change`);
@@ -324,6 +368,7 @@ export function runCli(
     stdout: (line) => process.stdout.write(`${line}\n`),
     stderr: (line) => process.stderr.write(`${line}\n`),
   },
+  doctorDeps?: DoctorDeps,
 ): number {
   if (argv.length === 0) {
     io.stdout(usageText());
@@ -362,7 +407,7 @@ export function runCli(
     switch (command) {
       case "install": {
         if (flags.json) {
-          throw new InstallerError("--json is supported only with status");
+          throw new InstallerError("--json is supported only with status and doctor");
         }
         const result = installExtension(flags.options);
         renderInstallResult(result, io);
@@ -372,6 +417,26 @@ export function runCli(
         const result = statusExtension(flags.options);
         renderStatusResult(result, flags.json, io);
         return result.ok ? 0 : 1;
+      }
+      case "doctor": {
+        for (const flag of flags.seen) {
+          if (!DOCTOR_ALLOWED_FLAGS.has(flag)) {
+            throw new InstallerError(
+              "doctor accepts only --dir, --mem, --home, --port, and --json",
+            );
+          }
+        }
+        const report = runDoctor(
+          {
+            dir: flags.options.dir,
+            mem: flags.options.mem,
+            home: flags.options.home,
+            port: flags.options.port,
+          },
+          doctorDeps,
+        );
+        renderDoctorReport(report, flags.json, io);
+        return report.ok ? 0 : 1;
       }
       case "uninstall": {
         for (const flag of flags.seen) {

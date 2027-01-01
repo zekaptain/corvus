@@ -71,12 +71,42 @@ export class InstallerError extends Error {
   }
 }
 
+export type PresetName = "full" | "capture-only";
+
+export const PRESET_CONFIGS: Record<
+  PresetName,
+  {
+    sessionStartInjection: boolean;
+    perTurnRecall: boolean;
+    autoCapture: boolean;
+  }
+> = {
+  full: {
+    sessionStartInjection: true,
+    perTurnRecall: true,
+    autoCapture: true,
+  },
+  "capture-only": {
+    sessionStartInjection: false,
+    perTurnRecall: false,
+    autoCapture: false,
+  },
+};
+
+export function resolvePreset(raw: string): PresetName {
+  if (raw === "full" || raw === "capture-only") {
+    return raw;
+  }
+  throw new InstallerError(`invalid --preset ${raw}; expected full or capture-only`);
+}
+
 export interface ExtensionTargetOptions {
   dir?: string;
   mem?: string;
   home?: string;
   port?: number;
   spoolOnly?: boolean;
+  preset?: PresetName;
   sessionStartInjection?: boolean;
   sessionStartMaxChars?: number;
   sessionStartMaxItems?: number;
@@ -203,7 +233,7 @@ export function findExecutableOnPath(command: string): string | undefined {
   return undefined;
 }
 
-function isExecutableFile(filePath: string): boolean {
+export function isExecutableFile(filePath: string): boolean {
   try {
     const st = statSync(filePath);
     if (!st.isFile()) return false;
@@ -235,12 +265,12 @@ function resolveMemForInstall(given?: string): string {
   return found;
 }
 
-function resolveHome(given?: string): string {
+export function resolveHome(given?: string): string {
   const raw = given ?? process.env.AGENT_MEMORY_HOME ?? DEFAULT_AGENT_MEMORY_HOME;
   return resolve(expandTilde(raw));
 }
 
-function resolvePort(given?: number): number {
+export function resolvePort(given?: number): number {
   if (given !== undefined) {
     if (!Number.isInteger(given) || given <= 0 || given > 65535) {
       throw new InstallerError(`invalid --port ${given}; expected integer 1..65535`);
@@ -258,7 +288,7 @@ function resolvePort(given?: number): number {
   return DEFAULT_AGENT_MEMORY_PORT;
 }
 
-function resolveExtensionsDir(given?: string): string {
+export function resolveExtensionsDir(given?: string): string {
   const raw = given ?? DEFAULT_EXTENSIONS_DIR;
   return resolve(expandTilde(raw));
 }
@@ -385,7 +415,7 @@ function parseManifest(manifestPath: string): Manifest | null {
   }
 }
 
-function readInstalledConfig(configPath: string): InstalledConfigValues | null {
+export function readInstalledConfig(configPath: string): InstalledConfigValues | null {
   try {
     const st = lstatSync(configPath);
     if (st.isSymbolicLink() || !st.isFile()) {
@@ -560,7 +590,7 @@ function countOtherExtensions(extensionsDir: string): number {
   }
 }
 
-function shellQuote(arg: string): string {
+export function shellQuote(arg: string): string {
   if (/^[A-Za-z0-9_./:-]+$/.test(arg)) {
     return arg;
   }
@@ -605,7 +635,12 @@ export function installExtension(options: InstallOptions): InstallResult {
   const homePath = resolveHome(options.home);
   const port = resolvePort(options.port);
   const spoolOnly = Boolean(options.spoolOnly);
-  const sessionStartInjection = options.sessionStartInjection ?? DEFAULT_SESSION_START_INJECTION;
+  const presetDefaults =
+    options.preset !== undefined ? PRESET_CONFIGS[resolvePreset(options.preset)] : undefined;
+  const sessionStartInjection =
+    options.sessionStartInjection ??
+    presetDefaults?.sessionStartInjection ??
+    DEFAULT_SESSION_START_INJECTION;
   const sessionStartMaxChars = resolvePositiveIntOption(
     options.sessionStartMaxChars,
     "--session-start-max-chars",
@@ -621,7 +656,8 @@ export function installExtension(options: InstallOptions): InstallResult {
     "--session-start-timeout-ms",
     DEFAULT_SESSION_START_TIMEOUT_MS,
   );
-  const perTurnRecall = options.perTurnRecall ?? DEFAULT_PER_TURN_RECALL;
+  const perTurnRecall =
+    options.perTurnRecall ?? presetDefaults?.perTurnRecall ?? DEFAULT_PER_TURN_RECALL;
   const perTurnRecallMaxChars = resolvePositiveIntOption(
     options.perTurnRecallMaxChars,
     "--per-turn-recall-max-chars",
@@ -637,7 +673,7 @@ export function installExtension(options: InstallOptions): InstallResult {
     "--per-turn-recall-timeout-ms",
     DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
   );
-  const autoCapture = options.autoCapture ?? DEFAULT_AUTO_CAPTURE;
+  const autoCapture = options.autoCapture ?? presetDefaults?.autoCapture ?? DEFAULT_AUTO_CAPTURE;
   const sourceDir = options.sourceDir ?? defaultSourceDir();
 
   if (existsSync(extensionsDir)) {
@@ -849,6 +885,8 @@ export function installExtension(options: InstallOptions): InstallResult {
 }
 
 export function statusExtension(options: StatusOptions): StatusResult {
+  const presetDefaults =
+    options.preset !== undefined ? PRESET_CONFIGS[resolvePreset(options.preset)] : undefined;
   const extensionsDir = resolveExtensionsDir(options.dir);
   const target = join(extensionsDir, MANAGED_EXTENSION_DIR_NAME);
   const sourceDir = options.sourceDir ?? defaultSourceDir();
@@ -895,7 +933,9 @@ export function statusExtension(options: StatusOptions): StatusResult {
 
   const installedSessionStart = installedCfg?.sessionStart ?? DEFAULT_SESSION_START_CONFIG;
   const comparedSessionStartInjection =
-    options.sessionStartInjection ?? installedSessionStart.enabled;
+    options.sessionStartInjection ??
+    presetDefaults?.sessionStartInjection ??
+    installedSessionStart.enabled;
   const comparedMaxChars = resolvePositiveIntOption(
     options.sessionStartMaxChars,
     "--session-start-max-chars",
@@ -913,7 +953,8 @@ export function statusExtension(options: StatusOptions): StatusResult {
   );
 
   const installedPerTurn = installedCfg?.perTurnRecall ?? DEFAULT_PER_TURN_RECALL_CONFIG;
-  const comparedPerTurnRecall = options.perTurnRecall ?? installedPerTurn.enabled;
+  const comparedPerTurnRecall =
+    options.perTurnRecall ?? presetDefaults?.perTurnRecall ?? installedPerTurn.enabled;
   const comparedPerTurnMaxChars = resolvePositiveIntOption(
     options.perTurnRecallMaxChars,
     "--per-turn-recall-max-chars",
@@ -930,7 +971,8 @@ export function statusExtension(options: StatusOptions): StatusResult {
     installedPerTurn.timeoutMs,
   );
   const installedAutoCapture = installedCfg?.autoCapture ?? DEFAULT_AUTO_CAPTURE_CONFIG;
-  const comparedAutoCapture = options.autoCapture ?? installedAutoCapture.enabled;
+  const comparedAutoCapture =
+    options.autoCapture ?? presetDefaults?.autoCapture ?? installedAutoCapture.enabled;
 
   const desired = buildDesiredFiles(sourceDir, {
     mem: memForComparison,
