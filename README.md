@@ -45,8 +45,29 @@ bun install
 bun run typecheck
 bun run check
 bun test
+bun run build:binary
 bun run ci
 ```
+
+## Installation
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew install zekaptain/tap/corvus
+corvus setup
+```
+
+### Standalone binary (`curl | sh`)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zekaptain/corvus/main/scripts/install.sh | sh
+corvus setup
+```
+
+Optional installer environment variables: `CORVUS_VERSION` (defaults to the latest GitHub Release),
+`CORVUS_INSTALL_DIR` (defaults to `~/.local/bin`), and `CORVUS_RELEASE_BASE_URL` (override download
+origin).
 
 ## Quick setup
 

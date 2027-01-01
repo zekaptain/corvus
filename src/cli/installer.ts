@@ -60,6 +60,7 @@ import {
   parseInstalledConfig,
   serializeExtensionConfig,
 } from "../extension/config.ts";
+import { getEmbeddedExtensionFiles } from "./embedded-extension.ts";
 
 const PAYLOAD_FILES = [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME] as const;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -308,24 +309,29 @@ function resolvePositiveIntOption(
 }
 
 function buildDesiredFiles(
-  sourceDir: string,
+  sourceDir: string | undefined,
   cfg: DesiredConfigValues,
 ): Record<string, { data: Buffer; mode: number }> {
   const files: Record<string, { data: Buffer; mode: number }> = {};
   const hashes: Record<string, string> = {};
+  const embedded = sourceDir === undefined ? getEmbeddedExtensionFiles() : null;
 
   for (const name of EXTENSION_SOURCE_FILES) {
-    const srcPath = join(sourceDir, name);
     let data: Buffer;
-    try {
-      const st = statSync(srcPath);
-      if (!st.isFile()) {
+    if (embedded && Object.hasOwn(embedded, name)) {
+      data = Buffer.from(embedded[name]);
+    } else {
+      const srcPath = join(sourceDir ?? defaultSourceDir(), name);
+      try {
+        const st = statSync(srcPath);
+        if (!st.isFile()) {
+          throw new InstallerError(`bundled extension file ${srcPath} is missing`);
+        }
+        data = readFileSync(srcPath);
+      } catch (err) {
+        if (err instanceof InstallerError) throw err;
         throw new InstallerError(`bundled extension file ${srcPath} is missing`);
       }
-      data = readFileSync(srcPath);
-    } catch (err) {
-      if (err instanceof InstallerError) throw err;
-      throw new InstallerError(`bundled extension file ${srcPath} is missing`);
     }
     files[name] = { data, mode: 0o644 };
     hashes[name] = sha256Hex(data);
@@ -674,7 +680,7 @@ export function installExtension(options: InstallOptions): InstallResult {
     DEFAULT_PER_TURN_RECALL_TIMEOUT_MS,
   );
   const autoCapture = options.autoCapture ?? presetDefaults?.autoCapture ?? DEFAULT_AUTO_CAPTURE;
-  const sourceDir = options.sourceDir ?? defaultSourceDir();
+  const sourceDir = options.sourceDir;
 
   if (existsSync(extensionsDir)) {
     let st: ReturnType<typeof lstatSync>;
@@ -889,7 +895,7 @@ export function statusExtension(options: StatusOptions): StatusResult {
     options.preset !== undefined ? PRESET_CONFIGS[resolvePreset(options.preset)] : undefined;
   const extensionsDir = resolveExtensionsDir(options.dir);
   const target = join(extensionsDir, MANAGED_EXTENSION_DIR_NAME);
-  const sourceDir = options.sourceDir ?? defaultSourceDir();
+  const sourceDir = options.sourceDir;
   const inspected = inspectTarget(target);
   const sibling = detectSiblingConflict(extensionsDir);
   const warnings = sibling ? [sibling.warning] : [];
