@@ -4,6 +4,7 @@ import type { BridgeCallResult, BridgePort, BridgeSessionRef } from "../src/exte
 import {
   createGraphView,
   formatGraphDocumentText,
+  formatMetaGrid,
   openGraphOverlay,
   resolveGraphDocument,
 } from "../src/extension/graph-overlay.ts";
@@ -650,5 +651,114 @@ describe("graph-overlay interactive state machine and headless fallback", () => 
     // Clean disposal.
     ctrl.view.dispose?.();
     assert.equal(ctrl.getState().timerActive, false);
+  });
+
+  it("formats NodeCard metadata subheaders as equally spaced columns and rows across wide and compact cards", async () => {
+    // Direct unit checks on formatMetaGrid for 3-col, 2-col, and 1-col layouts.
+    const items = [
+      "Scope: corvus",
+      "Type: decision",
+      "ID: [mem:00000134]",
+      "Importance: 0.57",
+      "Confidence: 0.91",
+      "Trust: agent",
+    ];
+    const wideRows = formatMetaGrid(items, 78, 3);
+    assert.equal(wideRows.length, 2);
+    for (const row of wideRows) {
+      assert.ok(row.length <= 78);
+    }
+    const wideDiv0 = wideRows[0].indexOf(" │ ");
+    const wideDiv1 = wideRows[0].indexOf(" │ ", wideDiv0 + 3);
+    assert.ok(wideDiv0 > 0 && wideDiv1 > wideDiv0);
+    assert.equal(wideRows[1].indexOf(" │ "), wideDiv0);
+    assert.equal(wideRows[1].indexOf(" │ ", wideDiv0 + 3), wideDiv1);
+    // Equal column widths: second column width matches first column width.
+    assert.equal(wideDiv1 - (wideDiv0 + 3), wideDiv0);
+
+    const compactRows = formatMetaGrid(items, 48, 2);
+    assert.equal(compactRows.length, 3);
+    const compactDiv = compactRows[0].indexOf(" │ ");
+    assert.ok(compactDiv > 0);
+    for (const row of compactRows) {
+      assert.ok(row.length <= 48);
+      assert.equal(row.indexOf(" │ "), compactDiv);
+    }
+
+    const narrowRows = formatMetaGrid(items, 24, 1);
+    assert.equal(narrowRows.length, 6);
+    for (const row of narrowRows) {
+      assert.ok(row.length <= 24);
+    }
+
+    // Live rendered NodeCard aligns column dividers vertically on both wide (116) and compact (72) terminals.
+    const { bridge } = makeFakeBridge(() => ({
+      ok: true,
+      result: sampleAtlasPayload(false),
+    }));
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      sessionManager: new StubSessionManager("sid-meta-grid"),
+    };
+    let fakeNow = 50_000;
+    const ctrl = createGraphView(
+      ctx,
+      bridge,
+      { requestRender: () => {}, size: () => ({ rows: 30, columns: 116 }) },
+      { depth: "truecolor", dark: true },
+      () => {},
+      { now: () => fakeNow },
+    );
+    await flushMicrotasks();
+    ctrl.view.handleInput?.("\r"); // enter corvus cluster
+    // Select first memory (decision/fact) rather than entity by cycling typeFilter or stepping.
+    ctrl.view.handleInput?.("t"); // entity
+    ctrl.view.handleInput?.("t"); // first memory type
+    ctrl.view.handleInput?.("\r"); // open card
+    fakeNow += 1_500;
+
+    const cardInterior = (frame: string[]): string[] => {
+      const plain = frame.map(stripAnsi);
+      const topIdx = plain.findIndex((l) => l.includes("╭") && l.includes("╮"));
+      const botIdx = plain.findIndex((l) => l.includes("╰") && l.includes("╯"));
+      assert.ok(topIdx > 0 && botIdx > topIdx);
+      const leftCol = plain[topIdx].indexOf("╭");
+      const rightCol = plain[topIdx].indexOf("╮");
+      return plain.slice(topIdx + 1, botIdx).map((l) => l.slice(leftCol + 1, rightCol));
+    };
+
+    const wideCardLines = cardInterior(ctrl.view.render(116));
+    const scopeLineWide = wideCardLines.find((l) => l.includes("Scope: ") && l.includes("Type: "));
+    const impLineWide = wideCardLines.find(
+      (l) => l.includes("Importance: ") && l.includes("Confidence: "),
+    );
+    assert.ok(scopeLineWide && impLineWide, "wide card should render 3x2 metadata rows");
+    const firstSep = scopeLineWide.indexOf(" │ ");
+    const secondSep = scopeLineWide.indexOf(" │ ", firstSep + 3);
+    assert.ok(firstSep > 0 && secondSep > firstSep);
+    assert.equal(impLineWide.indexOf(" │ "), firstSep);
+    assert.equal(impLineWide.indexOf(" │ ", firstSep + 3), secondSep);
+
+    const compactCardLines = cardInterior(ctrl.view.render(72));
+    const scopeLineCompact = compactCardLines.find(
+      (l) => l.includes("Scope: ") && l.includes("Type: "),
+    );
+    const impLineCompact = compactCardLines.find(
+      (l) => l.includes("Importance: ") && l.includes("Confidence: "),
+    );
+    const trustLineCompact = compactCardLines.find(
+      (l) => l.includes("Trust: ") && l.includes("ID: "),
+    );
+    assert.ok(
+      scopeLineCompact && impLineCompact && trustLineCompact,
+      "compact card should render 2x3 metadata rows",
+    );
+    const cSep = scopeLineCompact.indexOf(" │ ");
+    assert.ok(cSep > 0);
+    assert.equal(impLineCompact.indexOf(" │ "), cSep);
+    assert.equal(trustLineCompact.indexOf(" │ "), cSep);
+
+    ctrl.view.dispose?.();
   });
 });
