@@ -14,12 +14,14 @@ import {
   buildPalette,
   computeFocalLens,
   condenseCanvasLabel,
+  contrastingOrbColor,
   createCameraSpring,
   easeOutCubic,
   eclipseAccentPair,
   galaxyCameraForCluster,
   interpolateCamera,
   parseMemoryAtlasResult,
+  rgbDistance,
   stepCameraSpring,
 } from "../src/extension/graph-layout.ts";
 
@@ -547,6 +549,63 @@ describe("graph-layout galaxy, solar system, filtering, and camera", () => {
     assert.notDeepEqual(p1, p2);
     const [l1, l2] = eclipseAccentPair(undefined, lightPal);
     assert.notDeepEqual(l1, l2);
+  });
+
+  it("gives orbiting satellites and solar-system bodies strong color contrast against their central sun", () => {
+    const atlas = sampleAtlas();
+    const darkPal = buildPalette({ dark: true });
+    const galaxy = buildGalaxyScene(atlas, { relationsOnly: false, filterQuery: "" }, darkPal);
+
+    // Every cluster's orbiting satellites must contrast with their cluster sun (especially stack suns).
+    for (const node of galaxy.clusters) {
+      for (const sat of node.satellites) {
+        const dist = rgbDistance(sat.rgb, node.rgb);
+        assert.ok(
+          dist >= 140,
+          `satellite around ${node.cluster.scope} too close to sun color: dist=${dist.toFixed(1)}`,
+        );
+      }
+    }
+
+    // Even when base memory color matches the sun (e.g. cyan entity around cyan stack sun), contrastingOrbColor shifts it away.
+    const shifted = contrastingOrbColor(darkPal.detectedStack, darkPal.detectedStack, 3, true);
+    assert.ok(rgbDistance(shifted, darkPal.detectedStack) >= 145);
+
+    // Orbiting bodies inside a project or stack cluster also contrast against coreRgb.
+    for (const cluster of atlas.clusters.filter(
+      (c) => c.kind === "project" || c.kind === "stack",
+    )) {
+      const sys = buildClusterSystem(
+        atlas,
+        cluster,
+        { relationsOnly: false, filterQuery: "" },
+        darkPal,
+      );
+      for (const body of sys.bodies) {
+        const dist = rgbDistance(body.rgb, sys.coreRgb);
+        assert.ok(
+          dist >= 140,
+          `body ${body.id} in ${cluster.scope} too close to core sun: dist=${dist.toFixed(1)}`,
+        );
+      }
+    }
+
+    // Sibling entities inside a multi-entity scope should span multiple distinct hues rather than collapsing to one.
+    const corvusCluster = atlas.clusters.find((c) => c.scope === "corvus");
+    assert.ok(corvusCluster);
+    const corvusSys = buildClusterSystem(
+      atlas,
+      corvusCluster,
+      { relationsOnly: false, filterQuery: "" },
+      darkPal,
+    );
+    const entityColors = new Set(
+      corvusSys.bodies.filter((b) => b.kind === "entity").map((b) => b.rgb.join(",")),
+    );
+    assert.ok(
+      entityColors.size >= 3,
+      `expected >=3 distinct entity hues, got ${entityColors.size}`,
+    );
   });
 
   it("matches filters across scopes, entity aliases, predicates, and memory content", () => {

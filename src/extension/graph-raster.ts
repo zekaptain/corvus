@@ -457,80 +457,179 @@ export class GraphFramebuffer {
   }
 
   /**
-   * Theme-anchored eclipse backdrop at far depth (`depth = 900`):
-   * - Architectural `+` fiducial crosshair grid with subtle camera parallax
-   * - Deterministic 4x4 Bayer + spatial hash stippled chromatic eclipse corona
+   * Deep-space cosmic backdrop at far depth (`depth = 900..915`):
+   * - Stratified randomly-offset parallax starfield (`+`, `·`, `.`) with Bayer-dithered twinkle
+   * - Subtle peripheral distant spiral and edge-on galaxies without a distracting foreground arc
+   */
+  drawCosmicBackdrop(timeSec: number, primaryRgb: Rgb, secondaryRgb: Rgb): void {
+    const hash = (a: number, b: number): number => {
+      const h = Math.sin(a * 127.1 + b * 311.7 + 74.7) * 43758.5453;
+      return h - Math.floor(h);
+    };
+
+    const starPalette: readonly Rgb[] = this.dark
+      ? [
+          [166, 202, 255], // cool ice-blue star
+          [214, 224, 242], // crisp silver-white star
+          [250, 218, 162], // warm pale gold star
+          [236, 186, 224], // soft rose-lilac star
+          primaryRgb,
+          secondaryRgb,
+        ]
+      : [[78, 108, 158], [104, 112, 134], [156, 118, 56], [138, 86, 134], primaryRgb, secondaryRgb];
+
+    // 1. Stratified randomly-jittered starfield so `+`, `·`, and `.` stars never align on a grid.
+    const cellW = 10;
+    const cellH = 5;
+    const cols = Math.max(3, Math.ceil(this.width / cellW));
+    const rows = Math.max(3, Math.ceil(this.height / cellH));
+
+    for (let gy = 0; gy < rows; gy += 1) {
+      for (let gx = 0; gx < cols; gx += 1) {
+        const seed = gy * 97 + gx * 31 + 13;
+        // Skip ~22% of strata organically for natural sky clustering & negative space.
+        if (hash(seed, 1.3) < 0.22) {
+          continue;
+        }
+        const jx = hash(seed, 2.7);
+        const jy = hash(seed, 4.1);
+        const tierRoll = hash(seed, 6.9);
+        const parallaxXMul = tierRoll > 0.78 ? 13 : tierRoll > 0.42 ? 9 : 5;
+        const parallaxYMul = tierRoll > 0.78 ? 7 : tierRoll > 0.42 ? 5 : 3;
+
+        const baseX = (gx + 0.08 + jx * 0.84) * cellW;
+        const baseY = (gy + 0.08 + jy * 0.84) * cellH;
+        const px =
+          (((baseX - this.camera.yaw * parallaxXMul) % this.width) + this.width) % this.width;
+        const py =
+          (((baseY + this.camera.pitch * parallaxYMul) % this.height) + this.height) % this.height;
+        const ix = Math.floor(px);
+        const iy = Math.floor(py);
+
+        const phase = hash(seed, 8.3) * Math.PI * 2;
+        const speed = 0.65 + hash(seed, 9.7) * 1.1;
+        const twinkle = 0.5 + 0.5 * Math.sin(timeSec * speed + phase);
+        const bayer = bayerThreshold(ix, iy);
+
+        let ch: string;
+        let blend: number;
+        if (tierRoll > 0.76) {
+          // Randomly offset `+` glint stars with subtle Bayer-dithered twinkle.
+          ch = twinkle * 0.75 + 0.25 > bayer * 0.65 ? "+" : "·";
+          blend = this.dark ? 0.26 + twinkle * 0.28 : 0.24 + twinkle * 0.22;
+        } else if (tierRoll > 0.4) {
+          ch = twinkle > 0.86 && bayer < 0.5 ? "+" : twinkle > 0.35 ? "·" : ".";
+          blend = this.dark ? 0.18 + twinkle * 0.2 : 0.18 + twinkle * 0.18;
+        } else {
+          // Far faint dust stars.
+          if (twinkle < bayer * 0.45) {
+            continue;
+          }
+          ch = twinkle > 0.62 ? "·" : ".";
+          blend = this.dark ? 0.13 + twinkle * 0.13 : 0.14 + twinkle * 0.12;
+        }
+
+        const tint = starPalette[Math.floor(hash(seed, 11.1) * starPalette.length)];
+        const col = mixRgb(this.bgRgb, tint, clamp(blend, 0.1, 0.58));
+        this.putCell(ix, iy, 912, ch, col, false);
+      }
+    }
+
+    // 2. Subtle distant galaxies tucked in deep space (`depth = 905`, very slow parallax).
+    const drawDistantGalaxy = (
+      uCenter: number,
+      vCenter: number,
+      rx: number,
+      ry: number,
+      tiltRad: number,
+      spiralArms: number,
+      coreTint: Rgb,
+      armTint: Rgb,
+      seedOffset: number,
+    ): void => {
+      const cx =
+        (((uCenter * this.width - this.camera.yaw * 3.8) % this.width) + this.width) % this.width;
+      const cy =
+        (((vCenter * this.height + this.camera.pitch * 2.4) % this.height) + this.height) %
+        this.height;
+      const cosT = Math.cos(tiltRad);
+      const sinT = Math.sin(tiltRad);
+      const padX = Math.ceil(rx + 2);
+      const padY = Math.ceil(Math.max(rx * 0.55, ry) + 2);
+      const galaxyRamp = " ·.,:+*";
+      const maxRamp = galaxyRamp.length - 1;
+
+      const minX = Math.max(0, Math.floor(cx - padX));
+      const maxX = Math.min(this.width - 1, Math.ceil(cx + padX));
+      const minY = Math.max(0, Math.floor(cy - padY));
+      const maxY = Math.min(this.height - 1, Math.ceil(cy + padY));
+
+      for (let y = minY; y <= maxY; y += 1) {
+        for (let x = minX; x <= maxX; x += 1) {
+          const dx = x - cx;
+          const dy = (y - cy) * ASPECT;
+          const lx = (dx * cosT - dy * sinT) / Math.max(1, rx);
+          const ly = (dx * sinT + dy * cosT) / Math.max(1, ry * ASPECT);
+          const r = Math.hypot(lx, ly);
+          if (r > 1.18) {
+            continue;
+          }
+
+          const radial = Math.exp(-r * r * 2.4);
+          let structure = radial;
+          if (spiralArms > 0 && r > 0.14) {
+            const ang = Math.atan2(ly, lx);
+            const armWave = 0.5 + 0.5 * Math.cos(spiralArms * ang - r * 3.8 + timeSec * 0.08);
+            structure = radial * (0.45 + 0.55 * armWave);
+          }
+          const h = hash(x + seedOffset, y + seedOffset * 3);
+          const thresh = bayerThreshold(x, y) * 0.65 + h * 0.35;
+          if (structure <= thresh * 0.52) {
+            continue;
+          }
+
+          const eff = clamp((structure - thresh * 0.38) * 1.45, 0, 1);
+          const ch =
+            r < 0.18 ? "+" : galaxyRamp[clamp(Math.round(eff * (maxRamp - 1)), 1, maxRamp - 1)];
+          const hue = mixRgb(coreTint, armTint, clamp(r * 1.15, 0, 1));
+          const blend = this.dark
+            ? clamp(0.14 + structure * 0.34, 0.12, 0.46)
+            : clamp(0.14 + structure * 0.24, 0.12, 0.36);
+          this.putCell(x, y, 905, ch, mixRgb(this.bgRgb, hue, blend), false);
+        }
+      }
+    };
+
+    const violetCore: Rgb = this.dark ? [232, 206, 255] : [118, 76, 174];
+    const indigoArm: Rgb = this.dark ? [126, 146, 246] : [86, 102, 186];
+    const warmCore: Rgb = this.dark ? [248, 214, 170] : [172, 118, 52];
+    const roseArm: Rgb = this.dark ? [222, 142, 196] : [164, 72, 134];
+
+    // Upper-left distant tilted spiral galaxy.
+    drawDistantGalaxy(0.17, 0.23, 7.2, 2.5, -0.34, 2, violetCore, indigoArm, 17);
+    // Lower-right distant edge-on lenticular galaxy.
+    drawDistantGalaxy(0.84, 0.78, 6.4, 1.35, 0.38, 0, warmCore, roseArm, 53);
+    // Faint upper-right distant dwarf galaxy on wider terminals.
+    if (this.width >= 84) {
+      drawDistantGalaxy(
+        0.85,
+        0.2,
+        4.6,
+        1.7,
+        -0.2,
+        2,
+        mixRgb(primaryRgb, [220, 232, 255], 0.5),
+        secondaryRgb,
+        89,
+      );
+    }
+  }
+
+  /**
+   * Backwards-compatible alias for `drawCosmicBackdrop`.
    */
   drawEclipseBackdrop(timeSec: number, primaryRgb: Rgb, secondaryRgb: Rgb): void {
-    const gridSpacingX = 14;
-    const gridSpacingY = 7;
-    const offX = ((-Math.round(this.camera.yaw * 10) % gridSpacingX) + gridSpacingX) % gridSpacingX;
-    const offY = ((Math.round(this.camera.pitch * 6) % gridSpacingY) + gridSpacingY) % gridSpacingY;
-    const gridRgb = mixRgb(this.bgRgb, primaryRgb, this.dark ? 0.16 : 0.22);
-
-    for (let y = offY; y < this.height; y += gridSpacingY) {
-      for (let x = offX; x < this.width; x += gridSpacingX) {
-        this.putCell(x, y, 910, "+", gridRgb, false);
-      }
-    }
-
-    const eclipseRamp = " ·.,:+*";
-    const maxRampIdx = eclipseRamp.length - 1;
-    const drift = Math.sin(timeSec * 0.25) * 0.015;
-    const cx = 1.16 + drift;
-    const cy = 1.24 - drift * 0.6;
-    const discRadius = 0.9;
-    const invW = 1 / Math.max(1, this.width - 1);
-    const invH = 1 / Math.max(1, this.height - 1);
-
-    for (let y = 0; y < this.height; y += 1) {
-      const v = y * invH;
-      const dy = v - cy;
-      for (let x = 0; x < this.width; x += 1) {
-        const u = x * invW;
-        const dx = (u - cx) * 1.15;
-        const dist = Math.hypot(dx, dy);
-
-        // Occulted interior of the eclipsing disc stays clean deep negative space.
-        let corona = 0;
-        if (dist >= discRadius) {
-          const delta = dist - discRadius;
-          corona = Math.exp(-delta * 6.6);
-        } else if (dist >= discRadius - 0.035) {
-          const inner = (dist - (discRadius - 0.035)) / 0.035;
-          corona = inner * inner * 0.65;
-        }
-        if (corona < 0.05) {
-          continue;
-        }
-
-        const angle = Math.atan2(dy, u - cx);
-        const arcT = clamp((angle + Math.PI) / (Math.PI * 0.52), 0, 1);
-        const shimmer = 0.91 + 0.09 * Math.sin(angle * 4 - timeSec * 0.45);
-        const density = clamp(corona * shimmer * 0.74, 0, 0.78);
-
-        const hRaw = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-        const hash = hRaw - Math.floor(hRaw);
-        const thresh = bayerThreshold(x, y) * 0.65 + hash * 0.35;
-        if (density <= thresh * 0.52) {
-          continue;
-        }
-
-        const eff = clamp((density - thresh * 0.44) * 1.55, 0, 1);
-        const glyphIdx = clamp(Math.round(eff * maxRampIdx), 1, maxRampIdx);
-        const ch = eclipseRamp[glyphIdx];
-        if (ch === " ") {
-          continue;
-        }
-
-        const hue = mixRgb(primaryRgb, secondaryRgb, arcT);
-        const blend = this.dark
-          ? clamp(0.16 + corona * 0.48, 0.14, 0.64)
-          : clamp(0.14 + corona * 0.34, 0.12, 0.48);
-        const col = mixRgb(this.bgRgb, hue, blend);
-        this.putCell(x, y, 900, ch, col, false);
-      }
-    }
+    this.drawCosmicBackdrop(timeSec, primaryRgb, secondaryRgb);
   }
 
   /**

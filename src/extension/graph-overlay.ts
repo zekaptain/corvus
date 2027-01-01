@@ -471,7 +471,7 @@ export function createGraphView(
     const tNow = now();
     const dtSec = Math.max(0, (tNow - lastTickMs) / 1000);
     if (!paused) {
-      motionElapsedSec += dtSec * (mode === "card" ? 0.25 : 1.0);
+      motionElapsedSec += dtSec * (mode === "card" ? 0.55 : 1.0);
       shimmerElapsedSec += dtSec;
     }
     lastTickMs = tNow;
@@ -944,8 +944,8 @@ export function createGraphView(
     }
 
     const activeCluster = galaxyScene.clusters[selectedClusterIndex]?.cluster;
-    const [eclipsePrimary, eclipseSecondary] = eclipseAccentPair(activeCluster, palette);
-    fb.drawEclipseBackdrop(timeSec, eclipsePrimary, eclipseSecondary);
+    const [cosmicPrimary, cosmicSecondary] = eclipseAccentPair(activeCluster, palette);
+    fb.drawCosmicBackdrop(timeSec, cosmicPrimary, cosmicSecondary);
     if (galaxyScene.ringRadius > 0.1) {
       fb.drawRing([0, 0, 0], galaxyScene.ringRadius, { tiltX: 0.06, dashed: true }, palette.ring);
     }
@@ -975,9 +975,9 @@ export function createGraphView(
         const sz = node.position[2] + Math.sin(ang) * sat.orbitRadius * Math.cos(sat.tilt);
         fb.drawOrb(
           [sx, sy, sz],
-          0.075,
+          0.095,
           dimmed ? scaleRgb(sat.rgb, 0.35) : sat.rgb,
-          selected ? 0.5 : 0.2,
+          selected ? 0.65 : 0.35,
         );
       }
 
@@ -1007,11 +1007,11 @@ export function createGraphView(
     sys: ClusterSystemScene,
     timeSec: number,
   ): void => {
-    const dimScene = mode === "card" ? 0.45 : 1.0;
+    const dimScene = mode === "card" ? 0.52 : 1.0;
     const dimRgb = (rgb: Rgb): Rgb => (dimScene < 1 ? mixRgb(palette.bg, rgb, dimScene) : rgb);
 
-    const [eclipsePrimary, eclipseSecondary] = eclipseAccentPair(sys.cluster, palette);
-    fb.drawEclipseBackdrop(timeSec, dimRgb(eclipsePrimary), dimRgb(eclipseSecondary));
+    const [cosmicPrimary, cosmicSecondary] = eclipseAccentPair(sys.cluster, palette);
+    fb.drawCosmicBackdrop(timeSec, dimRgb(cosmicPrimary), dimRgb(cosmicSecondary));
 
     // Concentric orbital rings.
     for (const r of sys.ringRadii) {
@@ -1200,7 +1200,7 @@ export function createGraphView(
           bgRgb: palette.bg,
         });
         const [loadPrimary, loadSecondary] = eclipseAccentPair(undefined, palette);
-        fb.drawEclipseBackdrop(currentMotionTimeSec(), loadPrimary, loadSecondary);
+        fb.drawCosmicBackdrop(currentMotionTimeSec(), loadPrimary, loadSecondary);
         fb.drawOrb([0, 0, 0], 0.52, palette.project, 1.0);
         fb.drawRing(
           [0, 0, 0],
