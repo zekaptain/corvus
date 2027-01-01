@@ -1,6 +1,6 @@
 {
   "name": "corvus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Standalone omp (oh-my-pi) memory extension backed by nucifraga",
   "type": "module",
   "license": "Apache-2.0",
