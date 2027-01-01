@@ -1,10 +1,8 @@
-import { afterEach, beforeEach, describe, it } from "bun:test";
-import assert from "node:assert/strict";
+import { describe, expect } from "bun:test";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,7 +10,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { runCli } from "../src/cli/index.ts";
@@ -44,11 +41,37 @@ import {
   serializeExtensionConfig,
   toSessionStartConfig,
 } from "../src/extension/config.ts";
+import { test } from "./helpers/fixtures.ts";
 
 interface TestManifest {
   managed_by: string;
   version: string;
   files: Record<string, string>;
+}
+
+interface TestLayout {
+  rootDir: string;
+  extDir: string;
+  homeDir: string;
+  memBin: string;
+  target: string;
+}
+
+function makeLayout(rootDir: string): TestLayout {
+  const extDir = join(rootDir, "omp", "agent", "extensions");
+  mkdirSync(extDir, { recursive: true });
+  const homeDir = join(rootDir, "ledger-home");
+  mkdirSync(homeDir, { recursive: true });
+  const memBin = join(rootDir, "mem");
+  writeFileSync(memBin, "#!/bin/sh\ncat > /dev/null\n");
+  chmodSync(memBin, 0o755);
+  return {
+    rootDir,
+    extDir,
+    homeDir,
+    memBin,
+    target: join(extDir, MANAGED_EXTENSION_DIR_NAME),
+  };
 }
 
 function readManifest(target: string): TestManifest {
@@ -61,6 +84,13 @@ function writeManifest(target: string, manifest: TestManifest): void {
 
 function manifestJson(files: Record<string, string>): string {
   return JSON.stringify({ managed_by: OWNER_MARKER, version: CORVUS_VERSION, files });
+}
+
+function readConfigJson(target: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")) as Record<
+    string,
+    unknown
+  >;
 }
 
 function createTestCli() {
@@ -79,527 +109,254 @@ function createTestCli() {
   };
 }
 
+function readNonEmptyLines(filePath: string): string[] {
+  try {
+    const text = readFileSync(filePath, "utf8").trim();
+    return text.length > 0 ? text.split("\n") : [];
+  } catch {
+    return [];
+  }
+}
+
 describe("corvus installer CLI", () => {
-  let rootDir: string;
-  let extDir: string;
-  let homeDir: string;
-  let memBin: string;
+  describe("install and update", () => {
+    test("installs with 0600 config and SHA-256 manifest", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
 
-  beforeEach(() => {
-    rootDir = mkdtempSync(join(tmpdir(), "corvus-cli-test-"));
-    extDir = join(rootDir, "omp", "agent", "extensions");
-    mkdirSync(extDir, { recursive: true });
-    homeDir = join(rootDir, "ledger-home");
-    mkdirSync(homeDir, { recursive: true });
-    memBin = join(rootDir, "mem");
-    writeFileSync(memBin, "#!/bin/sh\ncat > /dev/null\n");
-    chmodSync(memBin, 0o755);
-  });
-
-  afterEach(() => {
-    rmSync(rootDir, { recursive: true, force: true });
-  });
-
-  it("installs, reports status, updates cleanly, and uninstalls using --dir", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-
-    // Initially not installed
-    const st0 = cli(["status", "--dir", extDir]);
-    assert.equal(st0.code, 1);
-    assert.match(st0.stdout, /not installed/);
-
-    // Install
-    const inst = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9555",
-    ]);
-    assert.equal(inst.code, 0, inst.stderr);
-    assert.match(inst.stdout, /installed corvus extension/);
-    assert.ok(statSync(target).isDirectory());
-
-    // Config permissions and manifest hashes
-    assert.equal(statSync(join(target, CONFIG_FILE_NAME)).mode & 0o777, 0o600);
-    const cfg = JSON.parse(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")) as Record<
-      string,
-      unknown
-    >;
-    assert.equal(cfg.managed_by, OWNER_MARKER);
-    assert.equal(cfg.mem, memBin);
-    assert.equal(cfg.home, homeDir);
-    assert.equal(cfg.port, 9555);
-    assert.equal(cfg.spool_only, false);
-    assert.equal(cfg.sessionStartInjection, false);
-    assert.equal(cfg.sessionStartMaxChars, 2400);
-    assert.equal(cfg.sessionStartMaxItems, 12);
-    assert.equal(cfg.sessionStartTimeoutMs, 1500);
-
-    const manifest = JSON.parse(readFileSync(join(target, MANIFEST_FILE_NAME), "utf8")) as {
-      managed_by: string;
-      version: string;
-      files: Record<string, string>;
-    };
-    assert.equal(manifest.managed_by, OWNER_MARKER);
-    assert.equal(manifest.version, CORVUS_VERSION);
-    for (const file of [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME]) {
-      assert.equal(manifest.files[file], sha256Hex(readFileSync(join(target, file))));
-    }
-
-    // Status exits 0 and shows every payload file installed plus disabled injection state
-    const st1 = cli([
-      "status",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9555",
-    ]);
-    assert.equal(st1.code, 0, st1.stdout);
-    for (const file of [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME]) {
-      assert.match(st1.stdout, new RegExp(`${file}\\s+installed`));
-    }
-    assert.match(
-      st1.stdout,
-      /sessionStartInjection: disabled \(maxChars=2400, maxItems=12, timeoutMs=1500\)/,
-    );
-
-    const stJson0 = cli(["status", "--dir", extDir, "--json"]);
-    assert.equal(stJson0.code, 0);
-    const parsedJson0 = JSON.parse(stJson0.stdout) as {
-      sessionStartInjection: boolean | null;
-      sessionStart: {
-        enabled: boolean;
-        maxChars: number;
-        maxItems: number;
-        timeoutMs: number;
-      } | null;
-    };
-    assert.equal(parsedJson0.sessionStartInjection, false);
-    assert.deepEqual(parsedJson0.sessionStart, {
-      enabled: false,
-      maxChars: 2400,
-      maxItems: 12,
-      timeoutMs: 1500,
-    });
-
-    // Idempotent reinstall leaves file inodes unchanged
-    const inodesBefore = Object.fromEntries(
-      MANAGED_FILES.map((name) => [name, statSync(join(target, name)).ino]),
-    );
-    const reinst = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9555",
-    ]);
-    assert.equal(reinst.code, 0, reinst.stderr);
-    assert.match(reinst.stdout, /nothing to change/);
-    const inodesAfter = Object.fromEntries(
-      MANAGED_FILES.map((name) => [name, statSync(join(target, name)).ino]),
-    );
-    assert.deepEqual(inodesAfter, inodesBefore);
-
-    // Changing port causes status to report differs, and reinstall updates cleanly
-    const stPort = cli([
-      "status",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9666",
-    ]);
-    assert.equal(stPort.code, 1);
-    assert.match(stPort.stdout, /differs/);
-
-    const upd = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9666",
-    ]);
-    assert.equal(upd.code, 0, upd.stderr);
-    assert.match(upd.stdout, /updated corvus extension/);
-    const updatedCfg = JSON.parse(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")) as {
-      port: number;
-    };
-    assert.equal(updatedCfg.port, 9666);
-    assert.equal(cli(["status", "--dir", extDir]).code, 0);
-
-    // Uninstall removes managed directory and leaves extensions parent intact
-    const uninst = cli(["uninstall", "--dir", extDir]);
-    assert.equal(uninst.code, 0, uninst.stderr);
-    assert.match(uninst.stdout, /removed corvus extension/);
-    assert.equal(existsSync(target), false);
-    assert.equal(statSync(extDir).isDirectory(), true);
-
-    // Re-running uninstall is a clean no-op
-    const reuninst = cli(["uninstall", "--dir", extDir]);
-    assert.equal(reuninst.code, 0);
-    assert.match(reuninst.stdout, /not installed/);
-  });
-
-  it("leaves sibling extensions and files in --dir untouched", () => {
-    const cli = createTestCli();
-    const siblingFile = join(extDir, "custom-guard.ts");
-    writeFileSync(siblingFile, "export default function () {}\n");
-    const siblingDir = join(extDir, "agent-memory");
-    mkdirSync(siblingDir);
-    writeFileSync(join(siblingDir, "index.ts"), "// existing extension\n");
-
-    const inst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(inst.code, 0, inst.stderr);
-    assert.match(inst.stdout, /2 other extensions were left alone/);
-    assert.equal(readFileSync(siblingFile, "utf8"), "export default function () {}\n");
-    assert.equal(readFileSync(join(siblingDir, "index.ts"), "utf8"), "// existing extension\n");
-
-    const uninst = cli(["uninstall", "--dir", extDir]);
-    assert.equal(uninst.code, 0, uninst.stderr);
-    assert.match(uninst.stdout, /2 other extensions were left alone/);
-    assert.equal(readFileSync(siblingFile, "utf8"), "export default function () {}\n");
-    assert.equal(readFileSync(join(siblingDir, "index.ts"), "utf8"), "// existing extension\n");
-  });
-
-  it("warns on sibling agent-memory extension in install and status without modifying it", () => {
-    const cli = createTestCli();
-    const siblingDir = join(extDir, LEGACY_EXTENSION_DIR_NAME);
-    const siblingEntry = join(siblingDir, "index.ts");
-    const siblingContent = "// legacy agent-memory extension\n";
-    mkdirSync(siblingDir);
-    writeFileSync(siblingEntry, siblingContent);
-
-    // installExtension returns siblingConflict + warnings and leaves agent-memory/ untouched
-    const installRes = installExtension({ dir: extDir, mem: memBin, home: homeDir });
-    assert.equal(installRes.action, "installed");
-    assert.equal(installRes.siblingConflict, siblingDir);
-    assert.equal(installRes.otherExtensionsCount, 1);
-    assert.equal(installRes.warnings.length, 1);
-    assert.match(installRes.warnings[0] ?? "", /agent-memory/);
-    assert.match(installRes.warnings[0] ?? "", /mem extension uninstall/);
-    assert.equal(readFileSync(siblingEntry, "utf8"), siblingContent);
-
-    // Re-running install via CLI also succeeds, warns on stderr, and keeps agent-memory/ untouched
-    const cliInst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(cliInst.code, 0, cliInst.stderr);
-    assert.match(cliInst.stderr, /warning:.*agent-memory/);
-    assert.match(cliInst.stderr, /mem extension uninstall/);
-    assert.equal(readFileSync(siblingEntry, "utf8"), siblingContent);
-
-    // statusExtension and CLI status (text and --json) report the sibling conflict warning
-    const stResult = statusExtension({ dir: extDir });
-    assert.equal(stResult.ok, true);
-    assert.equal(stResult.siblingConflict, siblingDir);
-    assert.equal(stResult.warnings.length, 1);
-    assert.match(stResult.warnings[0] ?? "", /mem extension uninstall/);
-
-    const cliStatus = cli(["status", "--dir", extDir]);
-    assert.equal(cliStatus.code, 0, cliStatus.stderr);
-    assert.match(cliStatus.stdout, /warning:.*agent-memory/);
-    assert.match(cliStatus.stdout, /mem extension uninstall/);
-
-    const cliStatusJson = cli(["status", "--dir", extDir, "--json"]);
-    assert.equal(cliStatusJson.code, 0, cliStatusJson.stderr);
-    const parsedJson = JSON.parse(cliStatusJson.stdout) as {
-      ok: boolean;
-      siblingConflict: string | null;
-      warnings: string[];
-    };
-    assert.equal(parsedJson.ok, true);
-    assert.equal(parsedJson.siblingConflict, siblingDir);
-    assert.equal(parsedJson.warnings.length, 1);
-    assert.match(parsedJson.warnings[0] ?? "", /agent-memory/);
-
-    // Once sibling agent-memory/ is removed, status reports no conflict or warning
-    rmSync(siblingDir, { recursive: true, force: true });
-    const cleanStatusResult = statusExtension({ dir: extDir });
-    assert.equal(cleanStatusResult.ok, true);
-    assert.equal(cleanStatusResult.siblingConflict, null);
-    assert.deepEqual(cleanStatusResult.warnings, []);
-
-    const cleanCliStatus = cli(["status", "--dir", extDir]);
-    assert.equal(cleanCliStatus.code, 0, cleanCliStatus.stderr);
-    assert.doesNotMatch(cleanCliStatus.stdout, /warning:/);
-  });
-
-  it("creates missing extensions dir when parent exists and refuses when parent is missing", () => {
-    const cli = createTestCli();
-    const freshAgentDir = join(rootDir, "fresh-omp", "agent");
-    mkdirSync(freshAgentDir, { recursive: true });
-    const freshExtDir = join(freshAgentDir, "extensions");
-
-    const inst = cli(["install", "--dir", freshExtDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(inst.code, 0, inst.stderr);
-    assert.equal(existsSync(join(freshExtDir, MANAGED_EXTENSION_DIR_NAME, "index.ts")), true);
-
-    const missingParentExtDir = join(rootDir, "does-not-exist", "extensions");
-    const bad = cli(["install", "--dir", missingParentExtDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(bad.code, 1);
-    assert.match(bad.stderr, /does not exist/);
-  });
-
-  it("refuses foreign directories, files, symlinks, and unexpected user files", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-
-    // 1. Foreign directory without manifest.json
-    mkdirSync(target);
-    writeFileSync(join(target, "index.ts"), "// user's own extension\n");
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["status", "--dir", extDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    assert.equal(readFileSync(join(target, "index.ts"), "utf8"), "// user's own extension\n");
-    rmSync(target, { recursive: true, force: true });
-
-    // 2. Foreign manifest with wrong owner marker
-    mkdirSync(target);
-    writeFileSync(
-      join(target, MANIFEST_FILE_NAME),
-      JSON.stringify({ managed_by: "someone-else", version: "1.0.0", files: {} }),
-    );
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    rmSync(target, { recursive: true, force: true });
-
-    // 3. Regular file at target path
-    writeFileSync(target, "not a directory\n");
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    assert.equal(readFileSync(target, "utf8"), "not a directory\n");
-    unlinkSync(target);
-
-    // 4. Symlink at target path
-    const realElsewhere = join(rootDir, "elsewhere");
-    mkdirSync(realElsewhere);
-    symlinkSync(realElsewhere, target);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    unlinkSync(target);
-
-    // 5. Unexpected user file inside an otherwise managed directory
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
-    const userNote = join(target, "notes.txt");
-    writeFileSync(userNote, "keep me\n");
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["status", "--dir", extDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    assert.equal(readFileSync(userNote, "utf8"), "keep me\n");
-  });
-
-  it("refuses to overwrite or delete user-modified or missing managed files", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
-
-    // User edits mapper.ts
-    const mapperPath = join(target, "mapper.ts");
-    const modifiedContent = `${readFileSync(mapperPath, "utf8")}\n// local user edit\n`;
-    writeFileSync(mapperPath, modifiedContent);
-
-    const stMod = cli(["status", "--dir", extDir]);
-    assert.equal(stMod.code, 1);
-    assert.match(stMod.stdout, /mapper\.ts\s+modified/);
-
-    const instMod = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "9777",
-    ]);
-    assert.equal(instMod.code, 1);
-    assert.match(instMod.stderr, /user-modified/);
-    assert.equal(readFileSync(mapperPath, "utf8"), modifiedContent);
-
-    const uninstMod = cli(["uninstall", "--dir", extDir]);
-    assert.equal(uninstMod.code, 1);
-    assert.match(uninstMod.stderr, /user-modified/);
-    assert.equal(readFileSync(mapperPath, "utf8"), modifiedContent);
-
-    // Missing managed file also refuses install and uninstall
-    unlinkSync(mapperPath);
-    const stMiss = cli(["status", "--dir", extDir]);
-    assert.equal(stMiss.code, 1);
-    assert.match(stMiss.stdout, /mapper\.ts\s+missing/);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-  });
-
-  it("validates --mem, --port, and runs end-to-end via the CLI entrypoint", async () => {
-    const cli = createTestCli();
-    const badMem = join(rootDir, "not-executable");
-    writeFileSync(badMem, "echo nope\n");
-
-    const badMemRes = cli(["install", "--dir", extDir, "--mem", badMem, "--home", homeDir]);
-    assert.equal(badMemRes.code, 1);
-    assert.match(badMemRes.stderr, /not an executable/);
-
-    const badPortRes = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--port",
-      "0",
-    ]);
-    assert.equal(badPortRes.code, 1);
-    assert.match(badPortRes.stderr, /invalid --port/);
-
-    // Validate session-start CLI flags and --no-session-start-injection toggling
-    assert.equal(
-      cli([
+      const inst = cli([
         "install",
         "--dir",
         extDir,
         "--mem",
         memBin,
-        "--home",
-        homeDir,
-        "--session-start-max-chars",
-        "0",
-      ]).code,
-      1,
-    );
-    assert.equal(
-      cli([
-        "install",
-        "--dir",
-        extDir,
-        "--mem",
-        memBin,
-        "--home",
-        homeDir,
-        "--session-start-max-items",
-        "-2",
-      ]).code,
-      1,
-    );
-    assert.equal(
-      cli([
-        "install",
-        "--dir",
-        extDir,
-        "--mem",
-        memBin,
-        "--home",
-        homeDir,
-        "--session-start-timeout-ms=abc",
-      ]).code,
-      1,
-    );
-    assert.equal(cli(["uninstall", "--dir", extDir, "--session-start-injection"]).code, 1);
-
-    const optIn = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--session-start-injection",
-      "--session-start-max-chars",
-      "1200",
-      "--session-start-max-items",
-      "6",
-      "--session-start-timeout-ms",
-      "800",
-    ]);
-    assert.equal(optIn.code, 0, optIn.stderr);
-    const stOptInText = cli(["status", "--dir", extDir]);
-    assert.equal(stOptInText.code, 0);
-    assert.match(
-      stOptInText.stdout,
-      /sessionStartInjection: enabled \(maxChars=1200, maxItems=6, timeoutMs=800\)/,
-    );
-    const stOptInJson = cli(["status", "--dir", extDir, "--json"]);
-    assert.equal(stOptInJson.code, 0);
-    assert.deepEqual(JSON.parse(stOptInJson.stdout).sessionStart, {
-      enabled: true,
-      maxChars: 1200,
-      maxItems: 6,
-      timeoutMs: 800,
-    });
-    assert.equal(cli(["status", "--dir", extDir, "--no-session-start-injection"]).code, 1);
-
-    const optOut = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--no-session-start-injection",
-    ]);
-    assert.equal(optOut.code, 0, optOut.stderr);
-    assert.equal(
-      JSON.parse(cli(["status", "--dir", extDir, "--json"]).stdout).sessionStartInjection,
-      false,
-    );
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 0);
-
-    // Drive the actual CLI script in a subprocess against a temp dir and capture records.
-    const capturedPath = join(rootDir, "captured.jsonl");
-    const fakeMem = join(rootDir, "fake-mem");
-    writeFileSync(fakeMem, `#!/bin/sh\ncat > "${capturedPath}"\n`);
-    chmodSync(fakeMem, 0o755);
-
-    const cliEntry = resolve(import.meta.dir, "../src/cli/index.ts");
-    const proc = Bun.spawnSync(
-      [
-        process.execPath,
-        cliEntry,
-        "install",
-        "--dir",
-        extDir,
-        "--mem",
-        fakeMem,
         "--home",
         homeDir,
         "--port",
-        "9888",
-        "--spool-only",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    assert.equal(proc.exitCode, 0, proc.stderr.toString());
+        "9555",
+      ]);
+      expect(inst.code, inst.stderr).toBe(0);
+      expect(inst.stdout).toMatch(/installed corvus extension/);
+      expect(statSync(target).isDirectory()).toBe(true);
+      expect(statSync(join(target, CONFIG_FILE_NAME)).mode & 0o777).toBe(0o600);
 
-    // Load the installed extension directly from `<extDir>/corvus/index.ts` in a subprocess.
-    const installedIndex = join(extDir, MANAGED_EXTENSION_DIR_NAME, "index.ts");
-    const runner = join(rootDir, "drive-installed.ts");
-    writeFileSync(
-      runner,
-      `import corvusExtension from ${JSON.stringify(installedIndex)};
+      const cfg = readConfigJson(target);
+      expect(cfg.managed_by).toBe(OWNER_MARKER);
+      expect(cfg.mem).toBe(memBin);
+      expect(cfg.home).toBe(homeDir);
+      expect(cfg.port).toBe(9555);
+      expect(cfg.spool_only).toBe(false);
+      expect(cfg.sessionStartInjection).toBe(false);
+      expect(cfg.sessionStartMaxChars).toBe(2400);
+      expect(cfg.sessionStartMaxItems).toBe(12);
+      expect(cfg.sessionStartTimeoutMs).toBe(1500);
+
+      const manifest = readManifest(target);
+      expect(manifest.managed_by).toBe(OWNER_MARKER);
+      expect(manifest.version).toBe(CORVUS_VERSION);
+      for (const file of [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME]) {
+        expect(manifest.files[file]).toBe(sha256Hex(readFileSync(join(target, file))));
+      }
+    });
+
+    test("keeps file inodes unchanged on idempotent reinstall", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      const args = [
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--port",
+        "9555",
+      ];
+
+      expect(cli(args).code).toBe(0);
+      const inodesBefore = Object.fromEntries(
+        MANAGED_FILES.map((name) => [name, statSync(join(target, name)).ino]),
+      );
+      const reinst = cli(args);
+      expect(reinst.code, reinst.stderr).toBe(0);
+      expect(reinst.stdout).toMatch(/nothing to change/);
+      const inodesAfter = Object.fromEntries(
+        MANAGED_FILES.map((name) => [name, statSync(join(target, name)).ino]),
+      );
+      expect(inodesAfter).toEqual(inodesBefore);
+    });
+
+    test("detects config diff on port change and updates cleanly", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+
+      expect(
+        cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--port", "9555"])
+          .code,
+      ).toBe(0);
+      const stPort = cli([
+        "status",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--port",
+        "9666",
+      ]);
+      expect(stPort.code).toBe(1);
+      expect(stPort.stdout).toMatch(/differs/);
+
+      const upd = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--port",
+        "9666",
+      ]);
+      expect(upd.code, upd.stderr).toBe(0);
+      expect(upd.stdout).toMatch(/updated corvus extension/);
+      expect(readConfigJson(target).port).toBe(9666);
+      expect(cli(["status", "--dir", extDir]).code).toBe(0);
+    });
+
+    test("creates missing extensions dir when parent exists", ({ tmpDir }) => {
+      const { homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      const freshAgentDir = join(tmpDir, "fresh-omp", "agent");
+      mkdirSync(freshAgentDir, { recursive: true });
+      const freshExtDir = join(freshAgentDir, "extensions");
+
+      const inst = cli(["install", "--dir", freshExtDir, "--mem", memBin, "--home", homeDir]);
+      expect(inst.code, inst.stderr).toBe(0);
+      expect(existsSync(join(freshExtDir, MANAGED_EXTENSION_DIR_NAME, "index.ts"))).toBe(true);
+
+      const missingParentExtDir = join(tmpDir, "does-not-exist", "extensions");
+      const bad = cli([
+        "install",
+        "--dir",
+        missingParentExtDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+      ]);
+      expect(bad.code).toBe(1);
+      expect(bad.stderr).toMatch(/does not exist/);
+    });
+
+    test("upgrades older 7-file install missing config.ts", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+
+      unlinkSync(join(target, "config.ts"));
+      const manifest = readManifest(target);
+      manifest.files = Object.fromEntries(
+        Object.entries(manifest.files).filter(([name]) => name !== "config.ts"),
+      );
+      writeManifest(target, manifest);
+
+      const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
+      expect(st.installed).toBe(true);
+      expect(st.ok).toBe(false);
+      expect(st.files["config.ts"]).toBe("out of date");
+      for (const file of EXTENSION_SOURCE_FILES) {
+        if (file !== "config.ts") {
+          expect(st.files[file]).toBe("installed");
+        }
+      }
+
+      const stCli = cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(stCli.code).toBe(1);
+      expect(stCli.stdout).toMatch(/config\.ts\s+out of date/);
+
+      const upd = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(upd.code, upd.stderr).toBe(0);
+      expect(upd.stdout).toMatch(/updated corvus extension/);
+      expect(existsSync(join(target, "config.ts"))).toBe(true);
+      expect(readManifest(target).files["config.ts"]).toBe(
+        sha256Hex(readFileSync(join(target, "config.ts"))),
+      );
+
+      const stAfter = cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(stAfter.code, stAfter.stdout).toBe(0);
+      expect(stAfter.stdout).toMatch(/config\.ts\s+installed/);
+    });
+
+    test("removes obsolete manifest files on install and uninstall", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+
+      const retiredName = "legacy-helper.ts";
+      const retiredPath = join(target, retiredName);
+      const retiredBytes = Buffer.from("// retired helper\n", "utf8");
+      writeFileSync(retiredPath, retiredBytes);
+
+      const manifest = readManifest(target);
+      manifest.files[retiredName] = sha256Hex(retiredBytes);
+      writeManifest(target, manifest);
+
+      const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
+      expect(st.installed).toBe(true);
+      expect(st.ok).toBe(false);
+      expect(st.files[retiredName]).toBe("obsolete");
+
+      const upd = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(upd.code, upd.stderr).toBe(0);
+      expect(upd.stdout).toMatch(/updated corvus extension/);
+      expect(existsSync(retiredPath)).toBe(false);
+      const updatedManifest = readManifest(target);
+      expect(Object.hasOwn(updatedManifest.files, retiredName)).toBe(false);
+      expect(cli(["status", "--dir", extDir]).code).toBe(0);
+
+      writeFileSync(retiredPath, retiredBytes);
+      updatedManifest.files[retiredName] = sha256Hex(retiredBytes);
+      writeManifest(target, updatedManifest);
+      const uninst = cli(["uninstall", "--dir", extDir]);
+      expect(uninst.code, uninst.stderr).toBe(0);
+      expect(existsSync(target)).toBe(false);
+    });
+
+    test("captures events end-to-end from installed extension", async ({ tmpDir }) => {
+      const { extDir, homeDir } = makeLayout(tmpDir);
+      const capturedPath = join(tmpDir, "captured.jsonl");
+      const fakeMem = join(tmpDir, "fake-mem");
+      writeFileSync(fakeMem, `#!/bin/sh\ncat > "${capturedPath}"\n`);
+      chmodSync(fakeMem, 0o755);
+
+      const cliEntry = resolve(import.meta.dir, "../src/cli/index.ts");
+      const proc = Bun.spawnSync(
+        [
+          process.execPath,
+          cliEntry,
+          "install",
+          "--dir",
+          extDir,
+          "--mem",
+          fakeMem,
+          "--home",
+          homeDir,
+          "--port",
+          "9888",
+          "--spool-only",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+
+      const installedIndex = join(extDir, MANAGED_EXTENSION_DIR_NAME, "index.ts");
+      const runner = join(tmpDir, "drive-installed.ts");
+      writeFileSync(
+        runner,
+        `import corvusExtension from ${JSON.stringify(installedIndex)};
 const handlers = new Map();
 corvusExtension({
   pi: { VERSION: "19.1.1" },
@@ -618,272 +375,494 @@ const sm = {
 const ctx = { cwd: "/tmp/proj", mode: "print", hasUI: false, sessionManager: sm };
 for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
 for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
-await new Promise((r) => setTimeout(r, 120));
 `,
-    );
+      );
 
-    const extProc = Bun.spawnSync([process.execPath, runner], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    assert.equal(extProc.exitCode, 0, extProc.stderr.toString());
-    const lines = readFileSync(capturedPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((l) => JSON.parse(l) as { kind: string; harness_session_id: string });
-    assert.deepEqual(
-      lines.map((l) => [l.kind, l.harness_session_id]),
-      [
+      const extProc = Bun.spawnSync([process.execPath, runner], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(extProc.exitCode, extProc.stderr.toString()).toBe(0);
+      await expect
+        .poll(() => readNonEmptyLines(capturedPath).length, { interval: 10, timeout: 2000 })
+        .toBe(2);
+
+      const lines = readNonEmptyLines(capturedPath).map(
+        (l) => JSON.parse(l) as { kind: string; harness_session_id: string },
+      );
+      expect(lines.map((l) => [l.kind, l.harness_session_id])).toEqual([
         ["session_start", "sid-installed-e2e"],
         ["session_end", "sid-installed-e2e"],
-      ],
-    );
+      ]);
+    });
   });
 
-  it("upgrades older 7-file install missing config.ts", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
+  describe("presets and flags", () => {
+    test("supports session-start opt-in and opt-out flags", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
 
-    // Simulate an older 7-file install (without config.ts in disk or manifest.files).
-    unlinkSync(join(target, "config.ts"));
-    const manifest = readManifest(target);
-    manifest.files = Object.fromEntries(
-      Object.entries(manifest.files).filter(([name]) => name !== "config.ts"),
-    );
-    writeManifest(target, manifest);
+      const optIn = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--session-start-injection",
+        "--session-start-max-chars",
+        "1200",
+        "--session-start-max-items",
+        "6",
+        "--session-start-timeout-ms",
+        "800",
+      ]);
+      expect(optIn.code, optIn.stderr).toBe(0);
+      const stOptInText = cli(["status", "--dir", extDir]);
+      expect(stOptInText.code).toBe(0);
+      expect(stOptInText.stdout).toMatch(
+        /sessionStartInjection: enabled \(maxChars=1200, maxItems=6, timeoutMs=800\)/,
+      );
+      const stOptInJson = cli(["status", "--dir", extDir, "--json"]);
+      expect(stOptInJson.code).toBe(0);
+      expect(JSON.parse(stOptInJson.stdout).sessionStart).toEqual({
+        enabled: true,
+        maxChars: 1200,
+        maxItems: 6,
+        timeoutMs: 800,
+      });
+      expect(cli(["status", "--dir", extDir, "--no-session-start-injection"]).code).toBe(1);
 
-    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
-    assert.equal(st.installed, true);
-    assert.equal(st.ok, false);
-    assert.equal(st.files["config.ts"], "out of date");
-    for (const file of EXTENSION_SOURCE_FILES) {
-      if (file !== "config.ts") {
-        assert.equal(st.files[file], "installed");
+      const optOut = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--no-session-start-injection",
+      ]);
+      expect(optOut.code, optOut.stderr).toBe(0);
+      expect(
+        JSON.parse(cli(["status", "--dir", extDir, "--json"]).stdout).sessionStartInjection,
+      ).toBe(false);
+    });
+
+    test("supports --flag=value syntax and canonical JSON keys", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      const expectedJsonKeys = [
+        "autoCapture",
+        "command",
+        "files",
+        "installed",
+        "ok",
+        "perTurnRecall",
+        "sessionStart",
+        "sessionStartInjection",
+        "siblingConflict",
+        "target",
+        "version",
+        "warnings",
+      ];
+
+      const absentJson = cli(["status", `--dir=${extDir}`, "--json"]);
+      expect(absentJson.code).toBe(1);
+      expect(Object.keys(JSON.parse(absentJson.stdout)).sort()).toEqual(expectedJsonKeys);
+
+      const inst = cli([
+        "install",
+        `--dir=${extDir}`,
+        `--mem=${memBin}`,
+        `--home=${homeDir}`,
+        "--port=9612",
+        "--session-start-injection",
+        "--session-start-max-chars=1800",
+        "--session-start-max-items=6",
+        "--session-start-timeout-ms=900",
+        "--per-turn-recall",
+        "--per-turn-recall-max-chars=1100",
+        "--per-turn-recall-max-items=5",
+        "--per-turn-recall-timeout-ms=450",
+        "--auto-capture",
+      ]);
+      expect(inst.code, inst.stderr).toBe(0);
+      expect(inst.stdout).toMatch(
+        /perTurnRecall: enabled \(maxChars=1100, maxItems=5, timeoutMs=450\)/,
+      );
+      expect(inst.stdout).toMatch(/autoCapture: enabled/);
+
+      const installedJson = cli(["status", `--dir=${extDir}`, "--json"]);
+      expect(installedJson.code, installedJson.stdout).toBe(0);
+      const parsed = JSON.parse(installedJson.stdout) as Record<string, unknown>;
+      expect(Object.keys(parsed).sort()).toEqual(expectedJsonKeys);
+      expect(parsed.sessionStart).toEqual({
+        enabled: true,
+        maxChars: 1800,
+        maxItems: 6,
+        timeoutMs: 900,
+      });
+      expect(parsed.perTurnRecall).toEqual({
+        enabled: true,
+        maxChars: 1100,
+        maxItems: 5,
+        timeoutMs: 450,
+      });
+      expect(parsed.autoCapture).toEqual({ enabled: true });
+
+      const diffStatus = cli(["status", `--dir=${extDir}`, "--no-auto-capture"]);
+      expect(diffStatus.code).toBe(1);
+      expect(diffStatus.stdout).toMatch(/config\.json\s+differs/);
+
+      const updated = cli([
+        "install",
+        `--dir=${extDir}`,
+        `--mem=${memBin}`,
+        `--home=${homeDir}`,
+        "--port=9612",
+        "--no-per-turn-recall",
+        "--no-auto-capture",
+      ]);
+      expect(updated.code, updated.stderr).toBe(0);
+      expect(updated.stdout).toMatch(/perTurnRecall: disabled/);
+      expect(updated.stdout).toMatch(/autoCapture: disabled/);
+    });
+
+    test("supports --preset full and capture-only order-independently", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+      expect(readConfigJson(target).sessionStartInjection).toBe(false);
+      expect(readConfigJson(target).perTurnRecall).toBe(false);
+      expect(readConfigJson(target).autoCapture).toBe(false);
+
+      expect(
+        cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--preset", "full"])
+          .code,
+      ).toBe(0);
+      expect(readConfigJson(target).sessionStartInjection).toBe(true);
+      expect(readConfigJson(target).perTurnRecall).toBe(true);
+      expect(readConfigJson(target).autoCapture).toBe(true);
+
+      expect(
+        cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--preset", "full"])
+          .code,
+      ).toBe(0);
+      const diffStatus = cli([
+        "status",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--preset",
+        "capture-only",
+      ]);
+      expect(diffStatus.code).toBe(1);
+      expect(diffStatus.stdout).toMatch(/config\.json\s+differs/);
+
+      expect(
+        cli([
+          "install",
+          "--dir",
+          extDir,
+          "--mem",
+          memBin,
+          "--home",
+          homeDir,
+          "--preset",
+          "full",
+          "--no-auto-capture",
+        ]).code,
+      ).toBe(0);
+      expect(readConfigJson(target).sessionStartInjection).toBe(true);
+      expect(readConfigJson(target).perTurnRecall).toBe(true);
+      expect(readConfigJson(target).autoCapture).toBe(false);
+
+      const beforeOverride = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--no-auto-capture",
+        "--preset=full",
+      ]);
+      expect(beforeOverride.code, beforeOverride.stderr).toBe(0);
+      expect(beforeOverride.stdout).toMatch(/already installed.*nothing to change/);
+
+      expect(
+        cli([
+          "install",
+          "--dir",
+          extDir,
+          "--mem",
+          memBin,
+          "--home",
+          homeDir,
+          "--per-turn-recall",
+          "--preset",
+          "capture-only",
+        ]).code,
+      ).toBe(0);
+      expect(readConfigJson(target).sessionStartInjection).toBe(false);
+      expect(readConfigJson(target).perTurnRecall).toBe(true);
+      expect(readConfigJson(target).autoCapture).toBe(false);
+
+      expect(
+        cli([
+          "install",
+          "--dir",
+          extDir,
+          "--mem",
+          memBin,
+          "--home",
+          homeDir,
+          "--preset",
+          "capture-only",
+        ]).code,
+      ).toBe(0);
+      expect(readConfigJson(target).sessionStartInjection).toBe(false);
+      expect(readConfigJson(target).perTurnRecall).toBe(false);
+      expect(readConfigJson(target).autoCapture).toBe(false);
+    });
+
+    test("rejects unknown --preset on CLI and programmatic API", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
+
+      const badInstall = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--preset",
+        "unknown",
+      ]);
+      expect(badInstall.code).toBe(1);
+      expect(badInstall.stderr).toMatch(/invalid --preset unknown/);
+
+      const badStatus = cli(["status", "--dir", extDir, "--preset", "invalid"]);
+      expect(badStatus.code).toBe(1);
+      expect(badStatus.stderr).toMatch(/invalid --preset invalid/);
+
+      const badUninstall = cli(["uninstall", "--dir", extDir, "--preset", "full"]);
+      expect(badUninstall.code).toBe(1);
+      expect(badUninstall.stderr).toMatch(/uninstall accepts only --dir/);
+
+      expect(() =>
+        installExtension({
+          dir: extDir,
+          mem: memBin,
+          home: homeDir,
+          preset: "bogus" as "full",
+        }),
+      ).toThrow(/invalid --preset bogus/);
+      expect(() => statusExtension({ dir: extDir, preset: "bogus" as "full" })).toThrow(
+        /invalid --preset bogus/,
+      );
+    });
+
+    test("rejects non-executable --mem binary", ({ tmpDir }) => {
+      const { extDir, homeDir } = makeLayout(tmpDir);
+      const badMem = join(tmpDir, "not-executable");
+      writeFileSync(badMem, "echo nope\n");
+
+      const res = createTestCli()(["install", "--dir", extDir, "--mem", badMem, "--home", homeDir]);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/not an executable/);
+    });
+
+    test("rejects invalid install flags", ({ tmpDir }) => {
+      const { extDir } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      for (const { label, extra } of [
+        { label: "port=0", extra: ["--port=0"] },
+        { label: "port=70000", extra: ["--port=70000"] },
+        { label: "session-start-max-chars=0", extra: ["--session-start-max-chars=0"] },
+        { label: "session-start-max-items=-2", extra: ["--session-start-max-items", "-2"] },
+        { label: "session-start-timeout-ms=abc", extra: ["--session-start-timeout-ms=abc"] },
+        { label: "per-turn-recall-max-chars=0", extra: ["--per-turn-recall-max-chars=0"] },
+        { label: "per-turn-recall-max-items=-1", extra: ["--per-turn-recall-max-items=-1"] },
+        { label: "per-turn-recall-timeout-ms=abc", extra: ["--per-turn-recall-timeout-ms=abc"] },
+      ]) {
+        expect(cli(["install", `--dir=${extDir}`, ...extra]).code, label).toBe(1);
       }
-    }
+    });
 
-    const stCli = cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(stCli.code, 1);
-    assert.match(stCli.stdout, /config\.ts\s+out of date/);
-
-    // Upgrade cleanly via install
-    const upd = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(upd.code, 0, upd.stderr);
-    assert.match(upd.stdout, /updated corvus extension/);
-    assert.equal(existsSync(join(target, "config.ts")), true);
-
-    assert.equal(
-      readManifest(target).files["config.ts"],
-      sha256Hex(readFileSync(join(target, "config.ts"))),
-    );
-
-    const stAfter = cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(stAfter.code, 0, stAfter.stdout);
-    assert.match(stAfter.stdout, /config\.ts\s+installed/);
+    test("rejects malformed CLI invocations", () => {
+      const cli = createTestCli();
+      for (const { label, argv } of [
+        { label: "missing --dir value", argv: ["install", "--dir"] },
+        { label: "uninstall with --json", argv: ["uninstall", "--json"] },
+        {
+          label: "uninstall with injection flag",
+          argv: ["uninstall", "--session-start-injection"],
+        },
+      ]) {
+        expect(cli([...argv]).code, label).toBe(1);
+      }
+    });
   });
 
-  it("marks retired manifest files obsolete and removes them on install/uninstall", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
+  describe("safety refusals", () => {
+    test("refuses foreign directories, files, symlinks, and extra files", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
 
-    const retiredName = "legacy-helper.ts";
-    const retiredPath = join(target, retiredName);
-    const retiredBytes = Buffer.from("// retired helper\n", "utf8");
-    writeFileSync(retiredPath, retiredBytes);
+      // Foreign directory without manifest.json
+      mkdirSync(target);
+      writeFileSync(join(target, "index.ts"), "// user's own extension\n");
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["status", "--dir", extDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+      expect(readFileSync(join(target, "index.ts"), "utf8")).toBe("// user's own extension\n");
+      rmSync(target, { recursive: true, force: true });
 
-    const manifest = readManifest(target);
-    manifest.files[retiredName] = sha256Hex(retiredBytes);
-    writeManifest(target, manifest);
+      // Foreign manifest with wrong owner marker
+      mkdirSync(target);
+      writeFileSync(
+        join(target, MANIFEST_FILE_NAME),
+        JSON.stringify({ managed_by: "someone-else", version: "1.0.0", files: {} }),
+      );
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+      rmSync(target, { recursive: true, force: true });
 
-    const st = statusExtension({ dir: extDir, mem: memBin, home: homeDir });
-    assert.equal(st.installed, true);
-    assert.equal(st.ok, false);
-    assert.equal(st.files[retiredName], "obsolete");
+      // Regular file at target path
+      writeFileSync(target, "not a directory\n");
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+      expect(readFileSync(target, "utf8")).toBe("not a directory\n");
+      unlinkSync(target);
 
-    // Installing removes the retired file and updates manifest.json
-    const upd = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(upd.code, 0, upd.stderr);
-    assert.match(upd.stdout, /updated corvus extension/);
-    assert.equal(existsSync(retiredPath), false);
-    const updatedManifest = readManifest(target);
-    assert.equal(Object.hasOwn(updatedManifest.files, retiredName), false);
-    assert.equal(cli(["status", "--dir", extDir]).code, 0);
+      // Symlink at target path
+      const realElsewhere = join(tmpDir, "elsewhere");
+      mkdirSync(realElsewhere);
+      symlinkSync(realElsewhere, target);
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+      unlinkSync(target);
 
-    // Uninstall with a retired file still present in manifest removes everything cleanly
-    writeFileSync(retiredPath, retiredBytes);
-    updatedManifest.files[retiredName] = sha256Hex(retiredBytes);
-    writeManifest(target, updatedManifest);
-    const uninst = cli(["uninstall", "--dir", extDir]);
-    assert.equal(uninst.code, 0, uninst.stderr);
-    assert.equal(existsSync(target), false);
-  });
+      // Unexpected user file inside managed directory
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+      const userNote = join(target, "notes.txt");
+      writeFileSync(userNote, "keep me\n");
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["status", "--dir", extDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+      expect(readFileSync(userNote, "utf8")).toBe("keep me\n");
+    });
 
-  it("blocks overwrite or uninstall when a manifest-recorded file is missing", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
+    test("refuses overwrite or delete of modified or missing files", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
 
-    // Even a retired file recorded in manifest that is missing on disk blocks overwrite/uninstall
-    const retiredName = "retired.ts";
-    const manifest = readManifest(target);
-    manifest.files[retiredName] = sha256Hex(Buffer.from("// retired\n", "utf8"));
-    writeManifest(target, manifest);
+      const mapperPath = join(target, "mapper.ts");
+      const modifiedContent = `${readFileSync(mapperPath, "utf8")}\n// local user edit\n`;
+      writeFileSync(mapperPath, modifiedContent);
 
-    const st = statusExtension({ dir: extDir });
-    assert.equal(st.ok, false);
-    assert.equal(st.files[retiredName], "missing");
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-    assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-  });
+      const stMod = cli(["status", "--dir", extDir]);
+      expect(stMod.code).toBe(1);
+      expect(stMod.stdout).toMatch(/mapper\.ts\s+modified/);
 
-  it("rejects unsafe, prototype, or empty manifest file keys", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
+      const instMod = cli([
+        "install",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--port",
+        "9777",
+      ]);
+      expect(instMod.code).toBe(1);
+      expect(instMod.stderr).toMatch(/user-modified/);
+      expect(readFileSync(mapperPath, "utf8")).toBe(modifiedContent);
 
-    const manifestPath = join(target, MANIFEST_FILE_NAME);
-    const dummyHash = "a".repeat(64);
-    const badManifestJsons = [
-      manifestJson({}),
-      ...["../evil", "sub/file.ts", "..", ".", MANIFEST_FILE_NAME, "constructor", "prototype"].map(
-        (key) => manifestJson({ [key]: dummyHash }),
-      ),
-      `{"managed_by":${JSON.stringify(OWNER_MARKER)},"version":${JSON.stringify(CORVUS_VERSION)},"files":{"__proto__":${JSON.stringify(dummyHash)}}}`,
-    ];
+      const uninstMod = cli(["uninstall", "--dir", extDir]);
+      expect(uninstMod.code).toBe(1);
+      expect(uninstMod.stderr).toMatch(/user-modified/);
+      expect(readFileSync(mapperPath, "utf8")).toBe(modifiedContent);
 
-    for (const badJson of badManifestJsons) {
-      writeFileSync(manifestPath, badJson);
+      unlinkSync(mapperPath);
+      const stMiss = cli(["status", "--dir", extDir]);
+      expect(stMiss.code).toBe(1);
+      expect(stMiss.stdout).toMatch(/mapper\.ts\s+missing/);
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
+    });
+
+    test("blocks overwrite or uninstall when manifest file is missing", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+
+      const retiredName = "retired.ts";
+      const manifest = readManifest(target);
+      manifest.files[retiredName] = sha256Hex(Buffer.from("// retired\n", "utf8"));
+      writeManifest(target, manifest);
+
       const st = statusExtension({ dir: extDir });
-      assert.equal(st.ok, false);
-      assert.equal(st.installed, false);
-      assert.ok(st.invalidReason);
-      assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 1);
-      assert.equal(cli(["uninstall", "--dir", extDir]).code, 1);
-    }
-  });
-
-  it("supports --flag=value syntax, rejects invalid values, and projects canonical status --json keys", () => {
-    const cli = createTestCli();
-    const expectedJsonKeys = [
-      "autoCapture",
-      "command",
-      "files",
-      "installed",
-      "ok",
-      "perTurnRecall",
-      "sessionStart",
-      "sessionStartInjection",
-      "siblingConflict",
-      "target",
-      "version",
-      "warnings",
-    ];
-
-    // Absent target: JSON omits internal presentation fields
-    const absentJson = cli(["status", `--dir=${extDir}`, "--json"]);
-    assert.equal(absentJson.code, 1);
-    assert.deepEqual(Object.keys(JSON.parse(absentJson.stdout)).sort(), expectedJsonKeys);
-
-    // Install using --flag=value syntax including per-turn recall & auto-capture
-    const inst = cli([
-      "install",
-      `--dir=${extDir}`,
-      `--mem=${memBin}`,
-      `--home=${homeDir}`,
-      "--port=9612",
-      "--session-start-injection",
-      "--session-start-max-chars=1800",
-      "--session-start-max-items=6",
-      "--session-start-timeout-ms=900",
-      "--per-turn-recall",
-      "--per-turn-recall-max-chars=1100",
-      "--per-turn-recall-max-items=5",
-      "--per-turn-recall-timeout-ms=450",
-      "--auto-capture",
-    ]);
-    assert.equal(inst.code, 0, inst.stderr);
-    assert.match(
-      inst.stdout,
-      /perTurnRecall: enabled \(maxChars=1100, maxItems=5, timeoutMs=450\)/,
-    );
-    assert.match(inst.stdout, /autoCapture: enabled/);
-
-    const installedJson = cli(["status", `--dir=${extDir}`, "--json"]);
-    assert.equal(installedJson.code, 0, installedJson.stdout);
-    const parsed = JSON.parse(installedJson.stdout) as Record<string, unknown>;
-    assert.deepEqual(Object.keys(parsed).sort(), expectedJsonKeys);
-    assert.deepEqual(parsed.sessionStart, {
-      enabled: true,
-      maxChars: 1800,
-      maxItems: 6,
-      timeoutMs: 900,
+      expect(st.ok).toBe(false);
+      expect(st.files[retiredName]).toBe("missing");
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
     });
-    assert.deepEqual(parsed.perTurnRecall, {
-      enabled: true,
-      maxChars: 1100,
-      maxItems: 5,
-      timeoutMs: 450,
+
+    const dummyHash = "a".repeat(64);
+    test.for([
+      { label: "empty files", json: manifestJson({}) },
+      { label: "parent traversal", json: manifestJson({ "../evil": dummyHash }) },
+      { label: "nested path", json: manifestJson({ "sub/file.ts": dummyHash }) },
+      { label: "dotdot", json: manifestJson({ "..": dummyHash }) },
+      { label: "dot", json: manifestJson({ ".": dummyHash }) },
+      { label: "manifest filename", json: manifestJson({ [MANIFEST_FILE_NAME]: dummyHash }) },
+      { label: "constructor key", json: manifestJson({ constructor: dummyHash }) },
+      { label: "prototype key", json: manifestJson({ prototype: dummyHash }) },
+      {
+        label: "__proto__ key",
+        json: `{"managed_by":${JSON.stringify(OWNER_MARKER)},"version":${JSON.stringify(CORVUS_VERSION)},"files":{"__proto__":${JSON.stringify(dummyHash)}}}`,
+      },
+    ])("rejects unsafe manifest key: $label", ({ json }, { tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+
+      writeFileSync(join(target, MANIFEST_FILE_NAME), json);
+      const st = statusExtension({ dir: extDir });
+      expect(st.ok).toBe(false);
+      expect(st.installed).toBe(false);
+      expect(st.invalidReason).toBeTruthy();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(1);
+      expect(cli(["uninstall", "--dir", extDir]).code).toBe(1);
     });
-    assert.deepEqual(parsed.autoCapture, { enabled: true });
 
-    // Status with differing --no-per-turn-recall or --no-auto-capture reports config.json differs
-    const diffStatus = cli(["status", `--dir=${extDir}`, "--no-auto-capture"]);
-    assert.equal(diffStatus.code, 1);
-    assert.match(diffStatus.stdout, /config\.json\s+differs/);
+    test("keeps install intact when update fails on unwritable target", ({ tmpDir, cleanup }) => {
+      if (process.getuid?.() === 0) {
+        return;
+      }
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      expect(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
 
-    // Reinstall disabling per-turn recall and auto-capture updates cleanly
-    const updated = cli([
-      "install",
-      `--dir=${extDir}`,
-      `--mem=${memBin}`,
-      `--home=${homeDir}`,
-      "--port=9612",
-      "--no-per-turn-recall",
-      "--no-auto-capture",
-    ]);
-    assert.equal(updated.code, 0, updated.stderr);
-    assert.match(updated.stdout, /perTurnRecall: disabled/);
-    assert.match(updated.stdout, /autoCapture: disabled/);
+      const beforeManifest = readFileSync(join(target, MANIFEST_FILE_NAME), "utf8");
+      const beforeConfig = readFileSync(join(target, CONFIG_FILE_NAME), "utf8");
 
-    // Programmatic uninstallExtension returns structured result without CliIO
-    const uninst = uninstallExtension({ dir: extDir });
-    assert.deepEqual(uninst, {
-      target: join(extDir, MANAGED_EXTENSION_DIR_NAME),
-      removed: true,
-      otherExtensionsCount: 0,
-    });
-    assert.equal(uninstallExtension({ dir: extDir }).removed, false);
+      chmodSync(target, 0o555);
+      cleanup.add(() => chmodSync(target, 0o755));
 
-    // Invalid --flag=value and missing values fail cleanly
-    for (const badArgs of [
-      ["install", `--dir=${extDir}`, "--port=0"],
-      ["install", `--dir=${extDir}`, "--port=70000"],
-      ["install", `--dir=${extDir}`, "--session-start-max-chars=0"],
-      ["install", `--dir=${extDir}`, "--per-turn-recall-max-chars=0"],
-      ["install", `--dir=${extDir}`, "--per-turn-recall-max-items=-1"],
-      ["install", `--dir=${extDir}`, "--per-turn-recall-timeout-ms=abc"],
-      ["install", "--dir"],
-      ["uninstall", `--dir=${extDir}`, "--json"],
-    ]) {
-      assert.equal(cli(badArgs).code, 1, `expected failure for ${badArgs.join(" ")}`);
-    }
-  });
-
-  it("leaves existing install intact when update fails on an unwritable target", () => {
-    if (process.getuid?.() === 0) {
-      return;
-    }
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    assert.equal(cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
-
-    const beforeManifest = readFileSync(join(target, MANIFEST_FILE_NAME), "utf8");
-    const beforeConfig = readFileSync(join(target, CONFIG_FILE_NAME), "utf8");
-
-    chmodSync(target, 0o555);
-    try {
       const res = cli([
         "install",
         "--dir",
@@ -894,296 +873,279 @@ await new Promise((r) => setTimeout(r, 120));
         homeDir,
         "--session-start-injection",
       ]);
-      assert.equal(res.code, 1);
-      assert.match(res.stderr, /nothing was changed/);
-    } finally {
-      chmodSync(target, 0o755);
-    }
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/nothing was changed/);
 
-    assert.equal(readFileSync(join(target, MANIFEST_FILE_NAME), "utf8"), beforeManifest);
-    assert.equal(readFileSync(join(target, CONFIG_FILE_NAME), "utf8"), beforeConfig);
-    assert.equal(cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
+      chmodSync(target, 0o755);
+      expect(readFileSync(join(target, MANIFEST_FILE_NAME), "utf8")).toBe(beforeManifest);
+      expect(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")).toBe(beforeConfig);
+      expect(cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code).toBe(0);
+    });
   });
 
-  it("supports --preset full and capture-only with order-independent flag overrides", () => {
-    const cli = createTestCli();
-    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
-    const readCfg = () =>
-      JSON.parse(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")) as Record<string, unknown>;
+  describe("status and uninstall", () => {
+    test("reports not-installed, installed text/JSON, and clean uninstall", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin, target } = makeLayout(tmpDir);
+      const cli = createTestCli();
 
-    // Default install without --preset keeps all three opt-in features off
-    const defaultInst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
-    assert.equal(defaultInst.code, 0, defaultInst.stderr);
-    assert.equal(readCfg().sessionStartInjection, false);
-    assert.equal(readCfg().perTurnRecall, false);
-    assert.equal(readCfg().autoCapture, false);
+      const st0 = cli(["status", "--dir", extDir]);
+      expect(st0.code).toBe(1);
+      expect(st0.stdout).toMatch(/not installed/);
 
-    // --preset full turns all three on
-    const fullInst = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--preset",
-      "full",
-    ]);
-    assert.equal(fullInst.code, 0, fullInst.stderr);
-    assert.equal(readCfg().sessionStartInjection, true);
-    assert.equal(readCfg().perTurnRecall, true);
-    assert.equal(readCfg().autoCapture, true);
+      expect(
+        cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--port", "9555"])
+          .code,
+      ).toBe(0);
 
-    // status --preset full matches; status --preset capture-only reports config diff
-    assert.equal(
-      cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--preset", "full"]).code,
-      0,
-    );
-    const diffStatus = cli([
-      "status",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--preset",
-      "capture-only",
-    ]);
-    assert.equal(diffStatus.code, 1);
-    assert.match(diffStatus.stdout, /config\.json\s+differs/);
+      const st1 = cli([
+        "status",
+        "--dir",
+        extDir,
+        "--mem",
+        memBin,
+        "--home",
+        homeDir,
+        "--port",
+        "9555",
+      ]);
+      expect(st1.code, st1.stdout).toBe(0);
+      for (const file of [...EXTENSION_SOURCE_FILES, CONFIG_FILE_NAME]) {
+        expect(st1.stdout).toMatch(new RegExp(`${file}\\s+installed`));
+      }
+      expect(st1.stdout).toMatch(
+        /sessionStartInjection: disabled \(maxChars=2400, maxItems=12, timeoutMs=1500\)/,
+      );
 
-    // Explicit flag AFTER --preset overrides preset
-    const afterOverride = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--preset",
-      "full",
-      "--no-auto-capture",
-    ]);
-    assert.equal(afterOverride.code, 0, afterOverride.stderr);
-    assert.equal(readCfg().sessionStartInjection, true);
-    assert.equal(readCfg().perTurnRecall, true);
-    assert.equal(readCfg().autoCapture, false);
+      const stJson0 = cli(["status", "--dir", extDir, "--json"]);
+      expect(stJson0.code).toBe(0);
+      const parsedJson0 = JSON.parse(stJson0.stdout) as {
+        sessionStartInjection: boolean | null;
+        sessionStart: {
+          enabled: boolean;
+          maxChars: number;
+          maxItems: number;
+          timeoutMs: number;
+        } | null;
+      };
+      expect(parsedJson0.sessionStartInjection).toBe(false);
+      expect(parsedJson0.sessionStart).toEqual({
+        enabled: false,
+        maxChars: 2400,
+        maxItems: 12,
+        timeoutMs: 1500,
+      });
 
-    // Explicit flag BEFORE --preset overrides preset identically
-    const beforeOverride = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--no-auto-capture",
-      "--preset=full",
-    ]);
-    assert.equal(beforeOverride.code, 0, beforeOverride.stderr);
-    assert.match(beforeOverride.stdout, /already installed.*nothing to change/);
-    assert.equal(readCfg().sessionStartInjection, true);
-    assert.equal(readCfg().perTurnRecall, true);
-    assert.equal(readCfg().autoCapture, false);
+      const uninst = cli(["uninstall", "--dir", extDir]);
+      expect(uninst.code, uninst.stderr).toBe(0);
+      expect(uninst.stdout).toMatch(/removed corvus extension/);
+      expect(existsSync(target)).toBe(false);
+      expect(statSync(extDir).isDirectory()).toBe(true);
 
-    // --preset capture-only disables all three, and explicit flags override in either order
-    const captureOnly = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--per-turn-recall",
-      "--preset",
-      "capture-only",
-    ]);
-    assert.equal(captureOnly.code, 0, captureOnly.stderr);
-    assert.equal(readCfg().sessionStartInjection, false);
-    assert.equal(readCfg().perTurnRecall, true);
-    assert.equal(readCfg().autoCapture, false);
+      const reuninst = cli(["uninstall", "--dir", extDir]);
+      expect(reuninst.code).toBe(0);
+      expect(reuninst.stdout).toMatch(/not installed/);
+    });
 
-    const captureOnlyAllOff = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--preset",
-      "capture-only",
-    ]);
-    assert.equal(captureOnlyAllOff.code, 0, captureOnlyAllOff.stderr);
-    assert.equal(readCfg().sessionStartInjection, false);
-    assert.equal(readCfg().perTurnRecall, false);
-    assert.equal(readCfg().autoCapture, false);
+    test("returns structured result from programmatic uninstallExtension", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      expect(
+        createTestCli()(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code,
+      ).toBe(0);
 
-    // Unknown preset fails cleanly on CLI and programmatic API
-    const badInstall = cli([
-      "install",
-      "--dir",
-      extDir,
-      "--mem",
-      memBin,
-      "--home",
-      homeDir,
-      "--preset",
-      "unknown",
-    ]);
-    assert.equal(badInstall.code, 1);
-    assert.match(badInstall.stderr, /invalid --preset unknown/);
+      const uninst = uninstallExtension({ dir: extDir });
+      expect(uninst).toEqual({
+        target: join(extDir, MANAGED_EXTENSION_DIR_NAME),
+        removed: true,
+        otherExtensionsCount: 0,
+      });
+      expect(uninstallExtension({ dir: extDir }).removed).toBe(false);
+    });
 
-    const badStatus = cli(["status", "--dir", extDir, "--preset", "invalid"]);
-    assert.equal(badStatus.code, 1);
-    assert.match(badStatus.stderr, /invalid --preset invalid/);
+    test("leaves sibling extensions and files in --dir untouched", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      const siblingFile = join(extDir, "custom-guard.ts");
+      writeFileSync(siblingFile, "export default function () {}\n");
+      const siblingDir = join(extDir, "agent-memory");
+      mkdirSync(siblingDir);
+      writeFileSync(join(siblingDir, "index.ts"), "// existing extension\n");
 
-    const badUninstall = cli(["uninstall", "--dir", extDir, "--preset", "full"]);
-    assert.equal(badUninstall.code, 1);
-    assert.match(badUninstall.stderr, /uninstall accepts only --dir/);
+      const inst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(inst.code, inst.stderr).toBe(0);
+      expect(inst.stdout).toMatch(/2 other extensions were left alone/);
+      expect(readFileSync(siblingFile, "utf8")).toBe("export default function () {}\n");
+      expect(readFileSync(join(siblingDir, "index.ts"), "utf8")).toBe("// existing extension\n");
 
-    assert.throws(
-      () =>
-        installExtension({
-          dir: extDir,
-          mem: memBin,
-          home: homeDir,
-          preset: "bogus" as "full",
-        }),
-      /invalid --preset bogus/,
-    );
-    assert.throws(
-      () => statusExtension({ dir: extDir, preset: "bogus" as "full" }),
-      /invalid --preset bogus/,
-    );
+      const uninst = cli(["uninstall", "--dir", extDir]);
+      expect(uninst.code, uninst.stderr).toBe(0);
+      expect(uninst.stdout).toMatch(/2 other extensions were left alone/);
+      expect(readFileSync(siblingFile, "utf8")).toBe("export default function () {}\n");
+      expect(readFileSync(join(siblingDir, "index.ts"), "utf8")).toBe("// existing extension\n");
+    });
+
+    test("warns on legacy sibling conflict without modifying it", ({ tmpDir }) => {
+      const { extDir, homeDir, memBin } = makeLayout(tmpDir);
+      const cli = createTestCli();
+      const siblingDir = join(extDir, LEGACY_EXTENSION_DIR_NAME);
+      const siblingEntry = join(siblingDir, "index.ts");
+      const siblingContent = "// legacy agent-memory extension\n";
+      mkdirSync(siblingDir);
+      writeFileSync(siblingEntry, siblingContent);
+
+      const installRes = installExtension({ dir: extDir, mem: memBin, home: homeDir });
+      expect(installRes.action).toBe("installed");
+      expect(installRes.siblingConflict).toBe(siblingDir);
+      expect(installRes.otherExtensionsCount).toBe(1);
+      expect(installRes.warnings).toHaveLength(1);
+      expect(installRes.warnings[0]).toMatch(/agent-memory/);
+      expect(installRes.warnings[0]).toMatch(/mem extension uninstall/);
+      expect(readFileSync(siblingEntry, "utf8")).toBe(siblingContent);
+
+      const cliInst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+      expect(cliInst.code, cliInst.stderr).toBe(0);
+      expect(cliInst.stderr).toMatch(/warning:.*agent-memory/);
+      expect(cliInst.stderr).toMatch(/mem extension uninstall/);
+      expect(readFileSync(siblingEntry, "utf8")).toBe(siblingContent);
+
+      const stResult = statusExtension({ dir: extDir });
+      expect(stResult.ok).toBe(true);
+      expect(stResult.siblingConflict).toBe(siblingDir);
+      expect(stResult.warnings).toHaveLength(1);
+      expect(stResult.warnings[0]).toMatch(/mem extension uninstall/);
+
+      const cliStatus = cli(["status", "--dir", extDir]);
+      expect(cliStatus.code, cliStatus.stderr).toBe(0);
+      expect(cliStatus.stdout).toMatch(/warning:.*agent-memory/);
+      expect(cliStatus.stdout).toMatch(/mem extension uninstall/);
+
+      const cliStatusJson = cli(["status", "--dir", extDir, "--json"]);
+      expect(cliStatusJson.code, cliStatusJson.stderr).toBe(0);
+      const parsedJson = JSON.parse(cliStatusJson.stdout) as {
+        ok: boolean;
+        siblingConflict: string | null;
+        warnings: string[];
+      };
+      expect(parsedJson.ok).toBe(true);
+      expect(parsedJson.siblingConflict).toBe(siblingDir);
+      expect(parsedJson.warnings).toHaveLength(1);
+      expect(parsedJson.warnings[0]).toMatch(/agent-memory/);
+
+      rmSync(siblingDir, { recursive: true, force: true });
+      const cleanStatusResult = statusExtension({ dir: extDir });
+      expect(cleanStatusResult.ok).toBe(true);
+      expect(cleanStatusResult.siblingConflict).toBeNull();
+      expect(cleanStatusResult.warnings).toEqual([]);
+
+      const cleanCliStatus = cli(["status", "--dir", extDir]);
+      expect(cleanCliStatus.code, cleanCliStatus.stderr).toBe(0);
+      expect(cleanCliStatus.stdout).not.toMatch(/warning:/);
+    });
   });
 });
 
-describe("corvus extension config module", () => {
-  let rootDir: string;
+describe("extension config", () => {
+  test("parses timeout, positive int, and env override helpers", () => {
+    for (const { input, expected } of [
+      { input: 250, expected: 250 },
+      { input: " 1500 ", expected: 1500 },
+      { input: 0, expected: undefined },
+      { input: -5, expected: undefined },
+      { input: "abc", expected: undefined },
+    ]) {
+      expect(parsePositiveTimeout(input), `parsePositiveTimeout(${String(input)})`).toBe(expected);
+    }
 
-  beforeEach(() => {
-    rootDir = mkdtempSync(join(tmpdir(), "corvus-config-test-"));
+    for (const { input, expected } of [
+      { input: 42, expected: 42 },
+      { input: 1.5, expected: 10 },
+      { input: 0, expected: 10 },
+      { input: "42", expected: 10 },
+    ]) {
+      expect(positiveIntOrDefault(input, 10), `positiveIntOrDefault(${String(input)})`).toBe(
+        expected,
+      );
+    }
+
+    for (const { input, expected } of [
+      { input: "1", expected: true },
+      { input: "TRUE", expected: true },
+      { input: "0", expected: false },
+      { input: "False", expected: false },
+      { input: "", expected: undefined },
+      { input: "maybe", expected: undefined },
+    ]) {
+      expect(
+        parseSessionStartEnvOverride(input),
+        `parseSessionStartEnvOverride(${String(input)})`,
+      ).toBe(expected);
+    }
   });
 
-  afterEach(() => {
-    rmSync(rootDir, { recursive: true, force: true });
-  });
-
-  it("parses positive timeouts, positive ints, and session-start env overrides", () => {
-    for (const [input, expected] of [
-      [250, 250],
-      [" 1500 ", 1500],
-      [0, undefined],
-      [-5, undefined],
-      ["abc", undefined],
-    ] as const) {
-      assert.equal(parsePositiveTimeout(input), expected);
-    }
-
-    for (const [input, expected] of [
-      [42, 42],
-      [1.5, 10],
-      [0, 10],
-      ["42", 10],
-    ] as const) {
-      assert.equal(positiveIntOrDefault(input, 10), expected);
-    }
-
-    for (const [input, expected] of [
-      ["1", true],
-      ["TRUE", true],
-      ["0", false],
-      ["False", false],
-      ["", undefined],
-      ["maybe", undefined],
-    ] as const) {
-      assert.equal(parseSessionStartEnvOverride(input), expected);
-    }
-
-    assert.deepEqual(
+  test("fills defaults in toSessionStartConfig", () => {
+    expect(
       toSessionStartConfig({
         sessionStartInjection: true,
         sessionStartMaxChars: 0,
         sessionStartMaxItems: 8,
         sessionStartTimeoutMs: 500,
       }),
+    ).toEqual({
+      enabled: true,
+      maxChars: DEFAULT_SESSION_START_CONFIG.maxChars,
+      maxItems: 8,
+      timeoutMs: 500,
+    });
+  });
+
+  test("resolves env defaults and reports missing/broken/directory reads", ({ tmpDir }) => {
+    process.env.AGENT_MEMORY_MEM = "/custom/mem";
+    process.env.AGENT_MEMORY_HOME = "/custom/home";
+    process.env.AGENT_MEMORY_PORT = "9123";
+    process.env.AGENT_MEMORY_SPOOL_ONLY = "1";
+    process.env.CORVUS_TOOL_TIMEOUT_MS = "4200";
+
+    const envCfg = envExtensionConfig();
+    expect(envCfg).toEqual({
+      mem: "/custom/mem",
+      home: "/custom/home",
+      port: 9123,
+      spoolOnly: true,
+      toolTimeoutMs: 4200,
+      sessionStartInjection: false,
+      sessionStartMaxChars: 2400,
+      sessionStartMaxItems: 12,
+      sessionStartTimeoutMs: 1500,
+      perTurnRecall: false,
+      perTurnRecallMaxChars: 900,
+      perTurnRecallMaxItems: 4,
+      perTurnRecallTimeoutMs: 300,
+      perTurnRecallMinScore: 0.1,
+      autoCapture: false,
+    });
+
+    expect(loadExtensionConfig(join(tmpDir, "missing.json")).config).toEqual(envCfg);
+
+    const brokenPath = join(tmpDir, "broken.json");
+    writeFileSync(brokenPath, "{broken");
+    expect(loadExtensionConfig(brokenPath).error ?? "").toMatch(/invalid JSON/);
+    expect(loadExtensionConfig(tmpDir).error ?? "").toMatch(/could not read/);
+  });
+
+  test("rejects invalid parseExtensionConfigObject inputs", () => {
+    for (const { label, input, pattern } of [
+      { label: "null", input: null as unknown, pattern: /JSON object/ },
+      { label: "array", input: [] as unknown, pattern: /JSON object/ },
       {
-        enabled: true,
-        maxChars: DEFAULT_SESSION_START_CONFIG.maxChars,
-        maxItems: 8,
-        timeoutMs: 500,
+        label: "blank mem",
+        input: { mem: "   " } as unknown,
+        pattern: /missing a valid "mem" path/,
       },
-    );
-  });
-
-  it("resolves env defaults when config file is absent and reports read or JSON errors", () => {
-    const prevEnv = {
-      AGENT_MEMORY_MEM: process.env.AGENT_MEMORY_MEM,
-      AGENT_MEMORY_HOME: process.env.AGENT_MEMORY_HOME,
-      AGENT_MEMORY_PORT: process.env.AGENT_MEMORY_PORT,
-      AGENT_MEMORY_SPOOL_ONLY: process.env.AGENT_MEMORY_SPOOL_ONLY,
-      CORVUS_TOOL_TIMEOUT_MS: process.env.CORVUS_TOOL_TIMEOUT_MS,
-    };
-    try {
-      process.env.AGENT_MEMORY_MEM = "/custom/mem";
-      process.env.AGENT_MEMORY_HOME = "/custom/home";
-      process.env.AGENT_MEMORY_PORT = "9123";
-      process.env.AGENT_MEMORY_SPOOL_ONLY = "1";
-      process.env.CORVUS_TOOL_TIMEOUT_MS = "4200";
-
-      const envCfg = envExtensionConfig();
-      assert.deepEqual(envCfg, {
-        mem: "/custom/mem",
-        home: "/custom/home",
-        port: 9123,
-        spoolOnly: true,
-        toolTimeoutMs: 4200,
-        sessionStartInjection: false,
-        sessionStartMaxChars: 2400,
-        sessionStartMaxItems: 12,
-        sessionStartTimeoutMs: 1500,
-        perTurnRecall: false,
-        perTurnRecallMaxChars: 900,
-        perTurnRecallMaxItems: 4,
-        perTurnRecallTimeoutMs: 300,
-        perTurnRecallMinScore: 0.1,
-        autoCapture: false,
-      });
-
-      assert.deepEqual(loadExtensionConfig(join(rootDir, "missing.json")).config, envCfg);
-
-      const brokenPath = join(rootDir, "broken.json");
-      writeFileSync(brokenPath, "{broken");
-      assert.match(loadExtensionConfig(brokenPath).error ?? "", /invalid JSON/);
-
-      // Reading a directory path surfaces a clean read error
-      assert.match(loadExtensionConfig(rootDir).error ?? "", /could not read/);
-    } finally {
-      for (const [k, v] of Object.entries(prevEnv)) {
-        if (v === undefined) {
-          delete process.env[k];
-        } else {
-          process.env[k] = v;
-        }
-      }
+    ]) {
+      expect(parseExtensionConfigObject(input, "cfg.json").error ?? "", label).toMatch(pattern);
     }
   });
 
-  it("validates config objects, coerces invalid optional fields, and round-trips serialization", () => {
-    for (const [input, pattern] of [
-      [null, /JSON object/],
-      [[], /JSON object/],
-      [{ mem: "   " }, /missing a valid "mem" path/],
-    ] as const) {
-      assert.match(parseExtensionConfigObject(input, "cfg.json").error ?? "", pattern);
-    }
-
+  test("coerces invalid optional fields and parses valid config", () => {
     const coerced = parseExtensionConfigObject(
       {
         mem: "/bin/mem",
@@ -1193,9 +1155,9 @@ describe("corvus extension config module", () => {
       },
       "cfg.json",
     );
-    assert.equal(coerced.config?.port, undefined);
-    assert.equal(coerced.config?.sessionStartInjection, false);
-    assert.equal(coerced.config?.sessionStartMaxChars, DEFAULT_SESSION_START_CONFIG.maxChars);
+    expect(coerced.config?.port).toBeUndefined();
+    expect(coerced.config?.sessionStartInjection).toBe(false);
+    expect(coerced.config?.sessionStartMaxChars).toBe(DEFAULT_SESSION_START_CONFIG.maxChars);
 
     const parsed = parseExtensionConfigObject(
       {
@@ -1217,7 +1179,7 @@ describe("corvus extension config module", () => {
       },
       "cfg.json",
     );
-    assert.deepEqual(parsed.config, {
+    expect(parsed.config).toEqual({
       mem: "/bin/mem",
       home: "/tmp/ledger",
       port: 9999,
@@ -1234,7 +1196,9 @@ describe("corvus extension config module", () => {
       perTurnRecallMinScore: 0.25,
       autoCapture: true,
     });
+  });
 
+  test("round-trips serializeExtensionConfig through parseInstalledConfig", () => {
     const serialized = serializeExtensionConfig({
       managedBy: OWNER_MARKER,
       mem: "/bin/mem",
@@ -1251,8 +1215,8 @@ describe("corvus extension config module", () => {
       perTurnRecallTimeoutMs: 250,
       autoCapture: true,
     });
-    assert.equal(serialized.toString("utf8").endsWith("\n"), true);
-    assert.deepEqual(parseInstalledConfig(JSON.parse(serialized.toString("utf8"))), {
+    expect(serialized.toString("utf8").endsWith("\n")).toBe(true);
+    expect(parseInstalledConfig(JSON.parse(serialized.toString("utf8")))).toEqual({
       mem: "/bin/mem",
       home: "/tmp/ledger",
       port: 9494,
@@ -1274,8 +1238,16 @@ describe("corvus extension config module", () => {
         enabled: true,
       },
     });
-    for (const invalid of [null, [], "str", 42]) {
-      assert.equal(parseInstalledConfig(invalid), null);
+  });
+
+  test("returns null from parseInstalledConfig for non-objects", () => {
+    for (const { label, input } of [
+      { label: "null", input: null as unknown },
+      { label: "array", input: [] as unknown },
+      { label: "string", input: "str" as unknown },
+      { label: "number", input: 42 as unknown },
+    ]) {
+      expect(parseInstalledConfig(input), label).toBeNull();
     }
   });
 });
