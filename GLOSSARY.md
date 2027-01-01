@@ -1,13 +1,13 @@
 # Corvus
 
-The standalone omp (oh-my-pi) memory extension that captures session activity, exposes native memory tools, injects bounded active and per-turn memories, records inline citations, and triggers background memory extraction backed by the `agent-memory` Ledger.
+The standalone omp (oh-my-pi) memory extension that captures session activity, exposes native memory tools, injects bounded active and per-turn memories, records inline citations, and triggers background memory extraction backed by the `nucifraga` Ledger (formerly `agent-memory`).
 
 ## Language
 
 ### Runtime
 
 **Ledger**:
-The append-only `agent-memory` store that owns redaction, deterministic identities, memory lifecycle rules, spool storage, and authentication.
+The append-only `nucifraga` store that owns redaction, deterministic identities, memory lifecycle rules, spool storage, and authentication.
 _Avoid_: database, memory store, backend
 
 **Capture Record**:
@@ -35,7 +35,7 @@ The `[[mem:<8-char-id>]]` and `[[ev:<8-char-id>]]` tags emitted by the agent whe
 _Avoid_: manual citation, footnote tag
 
 **Auto-Capture**:
-The opt-in, strictly non-blocking dispatch of `extract_turn` on eligible main-session user messages and `checkpoint_compact` on compaction so `agent-memory` extracts durable memories in the background.
+The opt-in, strictly non-blocking dispatch of `extract_turn` on eligible main-session user messages and `checkpoint_compact` on compaction so `nucifraga` extracts durable memories in the background.
 _Avoid_: synchronous extraction, transcript scraping
 
 **Compaction Epoch**:

@@ -511,7 +511,7 @@ export async function openInjectionOverlay(
               title: "Corvus Memory Injection",
               subtitle: "Loading preview...",
               metaLines: [],
-              bodyLines: ["Querying agent-memory ledger for session-start memories..."],
+              bodyLines: ["Querying nucifraga ledger for session-start memories..."],
               tone: "info",
             };
           }

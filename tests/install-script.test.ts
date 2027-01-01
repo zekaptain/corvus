@@ -185,7 +185,7 @@ describe("scripts/render-homebrew-formula.ts", () => {
     assert.match(formula, /class Corvus < Formula/);
     assert.match(formula, /license "Apache-2\.0"/);
     assert.match(formula, /depends_on "gum"/);
-    assert.match(formula, /depends_on "zekaptain\/tap\/agent-memory"/);
+    assert.match(formula, /depends_on "zekaptain\/tap\/nucifraga"/);
     assert.match(formula, /releases\/download\/v0\.1\.0\/corvus-darwin-arm64/);
     assert.match(formula, new RegExp(`sha256 "${s1}"`));
     assert.match(formula, new RegExp(`sha256 "${s2}"`));

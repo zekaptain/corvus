@@ -5,7 +5,7 @@
  * directory under omp's extensions folder (for example between `corvus` and `agent-memory`)
  * is a single-line change.
  */
-export const CORVUS_VERSION = "0.1.0";
+export const CORVUS_VERSION = "0.1.1";
 export const OWNER_MARKER = "corvus";
 export const MANAGED_EXTENSION_DIR_NAME = "corvus";
 export const LEGACY_EXTENSION_DIR_NAME = "agent-memory";

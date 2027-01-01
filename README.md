@@ -1,11 +1,11 @@
 # corvus
 
-Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agent-memory` (`mem`).
+Standalone TypeScript memory extension for [omp](https://omp.sh) backed by [nucifraga](https://github.com/zekaptain/nucifraga) (`mem`, formerly `agent-memory`).
 
 ## What is included
 
 - **Session capture extension** (`src/extension/`): Maps omp lifecycle, message, tool, compaction,
-  subagent, switch, fork, and branch hook events to `agent-memory` schema v1 capture records and
+  subagent, switch, fork, and branch hook events to `nucifraga` schema v1 capture records and
   streams them non-blockingly to `mem records`.
 - **Consolidated 4-tool memory surface** (`src/extension/`): Registers `memory_search`,
   `memory_inspect`, `memory_write`, and `memory_review` over `mem bridge` (approval remains
@@ -36,7 +36,7 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
 ## Requirements
 
 - [Bun](https://bun.sh) (for development, typechecking, linting, and running tests/CLI)
-- An initialized `agent-memory` installation providing the `mem` CLI
+- An initialized `nucifraga` installation providing the `mem` CLI
 
 ## Development
 
@@ -84,7 +84,7 @@ back to built-in zero-dependency TTY prompts.
 
 `corvus setup` runs six idempotent steps:
 1. Checks that `omp` is installed on `PATH` (prints install instructions and exits before making changes if missing).
-2. Locates `mem` (via `--mem`, `config.json`, `PATH`, `~/.local/bin/mem`, or Homebrew bin directories), offering to bootstrap `uv` and run `uv tool install agent-memory` if absent.
+2. Locates `mem` (via `--mem`, `config.json`, `PATH`, `~/.local/bin/mem`, or Homebrew bin directories), offering to bootstrap `uv` and run `uv tool install nucifraga` if absent.
 3. Initializes the ledger with `mem init` when `<home>/memory.duckdb` does not exist.
 4. Installs and starts the OS background service (`mem service install` / `mem service start`) when supported by `mem`, then verifies reachability with `mem smoke --live` (gracefully warns on older `mem` versions without `mem service`).
 5. Detects sibling legacy `agent-memory` extensions, offering to remove unmodified installs via `mem extension uninstall --dir <dir>` and refusing to remove modified or foreign directories.
