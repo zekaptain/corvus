@@ -30,15 +30,23 @@ import {
   statusExtension,
   uninstallExtension,
 } from "./installer.ts";
+import { type SetupDeps, defaultSetupDeps, runSetup } from "./setup.ts";
 
 export interface CliIO {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
 }
 
+export interface CliDeps {
+  doctorDeps?: DoctorDeps;
+  setupDeps?: SetupDeps;
+}
+
 interface ParsedFlags {
   options: ExtensionTargetOptions;
   json: boolean;
+  yes: boolean;
+  dryRun: boolean;
   help: boolean;
   version: boolean;
   seen: Set<string>;
@@ -65,6 +73,13 @@ function usageText(): string {
     `corvus ${CORVUS_VERSION} - manage the corvus omp extension`,
     "",
     "Usage:",
+    "  corvus setup     [--yes|-y] [--dry-run] [--preset full|capture-only]",
+    "                   [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
+    "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
+    "                   [--session-start-max-items N] [--session-start-timeout-ms N]",
+    "                   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N]",
+    "                   [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N]",
+    "                   [--[no-]auto-capture]",
     "  corvus install   [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only]",
     "                   [--preset full|capture-only]",
     "                   [--[no-]session-start-injection] [--session-start-max-chars N]",
@@ -90,7 +105,10 @@ function usageText(): string {
     "  --port PORT                    agent-memory Quack port (default: $AGENT_MEMORY_PORT or 9494)",
     "  --spool-only                   write capture records directly to the spool",
     "  --preset NAME                  preset configuration: full (all on) or capture-only (all off);",
+    "                                 `corvus setup` defaults to full; `corvus install` defaults to all off;",
     "                                 explicit --[no-]* flags override the preset in any order",
+    "  -y, --yes                      auto-accept recommended prompts (with `corvus setup`)",
+    "  --dry-run                      show planned actions without changing the system (with `corvus setup`)",
     "  --session-start-injection      enable opt-in session-start memory injection (default: off)",
     "  --no-session-start-injection   disable session-start memory injection",
     `  --session-start-max-chars N    max characters for injected block (default: ${DEFAULT_SESSION_START_MAX_CHARS})`,
@@ -129,6 +147,8 @@ function parseFlags(args: string[]): ParsedFlags {
   const options: ExtensionTargetOptions = {};
   const seen = new Set<string>();
   let json = false;
+  let yes = false;
+  let dryRun = false;
   let help = false;
   let version = false;
 
@@ -140,6 +160,16 @@ function parseFlags(args: string[]): ParsedFlags {
     }
     if (arg === "-v" || arg === "--version") {
       version = true;
+      continue;
+    }
+    if (arg === "-y" || arg === "--yes") {
+      yes = true;
+      seen.add("--yes");
+      continue;
+    }
+    if (arg === "--dry-run") {
+      dryRun = true;
+      seen.add(arg);
       continue;
     }
     if (arg === "--spool-only") {
@@ -224,7 +254,7 @@ function parseFlags(args: string[]): ParsedFlags {
     }
   }
 
-  return { options, json, help, version, seen };
+  return { options, json, yes, dryRun, help, version, seen };
 }
 
 function formatSessionStartSummary(status: SessionStartStatus): string {
@@ -405,7 +435,12 @@ export function runCli(
 
   try {
     switch (command) {
+      case "setup":
+        throw new InstallerError("`corvus setup` requires the async CLI runner (runCliAsync)");
       case "install": {
+        if (flags.yes || flags.dryRun) {
+          throw new InstallerError("--yes and --dry-run are supported only with setup");
+        }
         if (flags.json) {
           throw new InstallerError("--json is supported only with status and doctor");
         }
@@ -414,6 +449,9 @@ export function runCli(
         return 0;
       }
       case "status": {
+        if (flags.yes || flags.dryRun) {
+          throw new InstallerError("--yes and --dry-run are supported only with setup");
+        }
         const result = statusExtension(flags.options);
         renderStatusResult(result, flags.json, io);
         return result.ok ? 0 : 1;
@@ -459,6 +497,55 @@ export function runCli(
   }
 }
 
+export async function runCliAsync(
+  argv: string[],
+  io: CliIO = {
+    stdout: (line) => process.stdout.write(`${line}\n`),
+    stderr: (line) => process.stderr.write(`${line}\n`),
+  },
+  deps: CliDeps = {},
+): Promise<number> {
+  if (argv[0] !== "setup") {
+    return runCli(argv, io, deps.doctorDeps);
+  }
+
+  let flags: ParsedFlags;
+  try {
+    flags = parseFlags(argv.slice(1));
+  } catch (err) {
+    io.stderr(`corvus: ${err instanceof Error ? err.message : err}`);
+    return 1;
+  }
+
+  if (flags.help) {
+    io.stdout(usageText());
+    return 0;
+  }
+  if (flags.version) {
+    io.stdout(`corvus ${CORVUS_VERSION}`);
+    return 0;
+  }
+
+  try {
+    if (flags.json) {
+      throw new InstallerError("--json is supported only with status and doctor");
+    }
+    const setupDeps = deps.setupDeps ?? defaultSetupDeps(io, { yes: flags.yes });
+    const result = await runSetup(
+      {
+        ...flags.options,
+        yes: flags.yes,
+        dryRun: flags.dryRun,
+      },
+      setupDeps,
+    );
+    return result.exitCode;
+  } catch (err) {
+    io.stderr(`corvus: ${err instanceof Error ? err.message : err}`);
+    return 1;
+  }
+}
+
 if (import.meta.main) {
-  process.exitCode = runCli(process.argv.slice(2));
+  process.exitCode = await runCliAsync(process.argv.slice(2));
 }
