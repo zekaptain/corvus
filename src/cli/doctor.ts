@@ -332,8 +332,7 @@ function checkMem(
         status: "fail",
         detail:
           "mem executable not found (checked --mem, Corvus config.json, PATH, and ~/.local/bin/mem)",
-        remediation:
-          "Install agent-memory (e.g. `uv tool install agent-memory`) or pass --mem <path>",
+        remediation: "Install agent-memory (e.g. `uv tool install nucifraga`) or pass --mem <path>",
       },
     };
   }

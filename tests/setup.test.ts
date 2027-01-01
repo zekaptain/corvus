@@ -171,10 +171,10 @@ function createHarness(initial: Partial<FakeSetupState> = {}) {
       command === FAKE_UV &&
       args[0] === "tool" &&
       args[1] === "install" &&
-      args[2] === "agent-memory"
+      args[2] === "nucifraga"
     ) {
       state.hasMemLocal = true;
-      return { exitCode: 0, stdout: "Installed agent-memory\n", stderr: "" };
+      return { exitCode: 0, stdout: "Installed nucifraga\n", stderr: "" };
     }
     if (args[0] === "--version") {
       return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
@@ -351,7 +351,7 @@ describe("corvus setup", () => {
     assert.equal(result.mem, FAKE_MEM);
     assert.equal(h.shellCalls.length, 1);
     assert.match(h.shellCalls[0], /astral\.sh\/uv\/install\.sh/);
-    assert.ok(h.calls.some((c) => c.includes("uv tool install agent-memory")));
+    assert.ok(h.calls.some((c) => c.includes("uv tool install nucifraga")));
     assert.ok(h.calls.some((c) => c.includes("init")));
     assert.ok(h.calls.some((c) => c.includes("service install")));
     assert.ok(h.calls.some((c) => c.includes("service start")));
@@ -411,7 +411,7 @@ describe("corvus setup", () => {
     assert.equal(rUv.exitCode, 0);
     assert.equal(declineUv.shellCalls.length, 0);
     assert.match(declineUv.out.join("\n"), /astral\.sh\/uv\/install\.sh/);
-    assert.match(declineUv.out.join("\n"), /uv tool install agent-memory/);
+    assert.match(declineUv.out.join("\n"), /uv tool install nucifraga/);
 
     const declineMem = createHarness({
       isTTY: true,
@@ -422,7 +422,7 @@ describe("corvus setup", () => {
     const rMem = await runSetup({ dir: FAKE_EXT_DIR }, declineMem.deps);
     assert.equal(rMem.exitCode, 0);
     assert.ok(!declineMem.calls.some((c) => c.includes("tool install")));
-    assert.match(declineMem.out.join("\n"), /uv tool install agent-memory/);
+    assert.match(declineMem.out.join("\n"), /uv tool install nucifraga/);
 
     // Non-TTY without --yes refuses to mutate and exits non-zero
     const nonTty = createHarness({

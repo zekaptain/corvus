@@ -343,6 +343,7 @@ describe("corvus doctor", () => {
     assert.equal(json.ok, false);
     assert.equal(checkById(json, "omp").status, "fail");
     assert.equal(checkById(json, "mem").status, "fail");
+    assert.match(checkById(json, "mem").remediation ?? "", /uv tool install nucifraga/);
     assert.equal(checkById(json, "ledger").status, "fail");
     assert.equal(checkById(json, "ledger").remediation, "mem --home /tmp/my-home --port 9777 init");
     assert.equal(checkById(json, "duckdb_extensions").status, "warn");

@@ -84,7 +84,7 @@ back to built-in zero-dependency TTY prompts.
 
 `corvus setup` runs six idempotent steps:
 1. Checks that `omp` is installed on `PATH` (prints install instructions and exits before making changes if missing).
-2. Locates `mem` (via `--mem`, `config.json`, `PATH`, `~/.local/bin/mem`, or Homebrew bin directories), offering to bootstrap `uv` and run `uv tool install agent-memory` if absent.
+2. Locates `mem` (via `--mem`, `config.json`, `PATH`, `~/.local/bin/mem`, or Homebrew bin directories), offering to bootstrap `uv` and run `uv tool install nucifraga` if absent.
 3. Initializes the ledger with `mem init` when `<home>/memory.duckdb` does not exist.
 4. Installs and starts the OS background service (`mem service install` / `mem service start`) when supported by `mem`, then verifies reachability with `mem smoke --live` (gracefully warns on older `mem` versions without `mem service`).
 5. Detects sibling legacy `agent-memory` extensions, offering to remove unmodified installs via `mem extension uninstall --dir <dir>` and refusing to remove modified or foreign directories.
