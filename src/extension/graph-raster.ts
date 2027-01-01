@@ -91,6 +91,13 @@ export interface CardSurface {
   cornerRadius?: number;
 }
 
+export interface StaticCardRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface LabelEntry {
   sx: number;
   sy: number;
@@ -273,7 +280,13 @@ export function sanitizeCellText(text: string): string {
     } else if (code >= 0x2500 && code <= 0x257f) {
       // Box-drawing chars are single-cell in monospace terminals.
       out += text[i];
-    } else if (code === 0x25cf || code === 0x25cb || code === 0x25c6 || code === 0x25c7) {
+    } else if (
+      code === 0x25cf ||
+      code === 0x25cb ||
+      code === 0x25c6 ||
+      code === 0x25c7 ||
+      code === 0x25e6
+    ) {
       out += text[i];
     } else if (code > 0x7e && code < 0x2e80) {
       // Keep simple single-cell Latin/symbol glyphs, replace anything exotic.
@@ -441,6 +454,97 @@ export class GraphFramebuffer {
       const ch = twinkle > 0.82 ? "+" : twinkle > 0.45 ? "·" : ".";
       this.putCell(parallaxX, parallaxY, 900, ch, twinkle > 0.7 ? starRgb : dimRgb, false);
     }
+  }
+
+  /**
+   * Theme-anchored eclipse backdrop at far depth (`depth = 900`):
+   * - Architectural `+` fiducial crosshair grid with subtle camera parallax
+   * - Deterministic 4x4 Bayer + spatial hash stippled chromatic eclipse corona
+   */
+  drawEclipseBackdrop(timeSec: number, primaryRgb: Rgb, secondaryRgb: Rgb): void {
+    const gridSpacingX = 14;
+    const gridSpacingY = 7;
+    const offX = ((-Math.round(this.camera.yaw * 10) % gridSpacingX) + gridSpacingX) % gridSpacingX;
+    const offY = ((Math.round(this.camera.pitch * 6) % gridSpacingY) + gridSpacingY) % gridSpacingY;
+    const gridRgb = mixRgb(this.bgRgb, primaryRgb, this.dark ? 0.16 : 0.22);
+
+    for (let y = offY; y < this.height; y += gridSpacingY) {
+      for (let x = offX; x < this.width; x += gridSpacingX) {
+        this.putCell(x, y, 910, "+", gridRgb, false);
+      }
+    }
+
+    const eclipseRamp = " ·.,:+*";
+    const maxRampIdx = eclipseRamp.length - 1;
+    const drift = Math.sin(timeSec * 0.25) * 0.015;
+    const cx = 1.16 + drift;
+    const cy = 1.24 - drift * 0.6;
+    const discRadius = 0.9;
+    const invW = 1 / Math.max(1, this.width - 1);
+    const invH = 1 / Math.max(1, this.height - 1);
+
+    for (let y = 0; y < this.height; y += 1) {
+      const v = y * invH;
+      const dy = v - cy;
+      for (let x = 0; x < this.width; x += 1) {
+        const u = x * invW;
+        const dx = (u - cx) * 1.15;
+        const dist = Math.hypot(dx, dy);
+
+        // Occulted interior of the eclipsing disc stays clean deep negative space.
+        let corona = 0;
+        if (dist >= discRadius) {
+          const delta = dist - discRadius;
+          corona = Math.exp(-delta * 6.6);
+        } else if (dist >= discRadius - 0.035) {
+          const inner = (dist - (discRadius - 0.035)) / 0.035;
+          corona = inner * inner * 0.65;
+        }
+        if (corona < 0.05) {
+          continue;
+        }
+
+        const angle = Math.atan2(dy, u - cx);
+        const arcT = clamp((angle + Math.PI) / (Math.PI * 0.52), 0, 1);
+        const shimmer = 0.91 + 0.09 * Math.sin(angle * 4 - timeSec * 0.45);
+        const density = clamp(corona * shimmer * 0.74, 0, 0.78);
+
+        const hRaw = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+        const hash = hRaw - Math.floor(hRaw);
+        const thresh = bayerThreshold(x, y) * 0.65 + hash * 0.35;
+        if (density <= thresh * 0.52) {
+          continue;
+        }
+
+        const eff = clamp((density - thresh * 0.44) * 1.55, 0, 1);
+        const glyphIdx = clamp(Math.round(eff * maxRampIdx), 1, maxRampIdx);
+        const ch = eclipseRamp[glyphIdx];
+        if (ch === " ") {
+          continue;
+        }
+
+        const hue = mixRgb(primaryRgb, secondaryRgb, arcT);
+        const blend = this.dark
+          ? clamp(0.16 + corona * 0.48, 0.14, 0.64)
+          : clamp(0.14 + corona * 0.34, 0.12, 0.48);
+        const col = mixRgb(this.bgRgb, hue, blend);
+        this.putCell(x, y, 900, ch, col, false);
+      }
+    }
+  }
+
+  /**
+   * Lightweight orbital stipple point (`·` / `◦`) for non-focal bodies in the halo.
+   */
+  drawStipplePoint(pos: Vec3, rgb: Rgb, dimmed = false): void {
+    const proj = this.project(pos);
+    if (!proj) {
+      return;
+    }
+    const base = scaleRgb(rgb, dimmed ? 0.34 : 0.78);
+    const col = this.fogColor(base, proj.depth);
+    const ch = !dimmed && proj.depth < this.camDist + 0.55 ? "◦" : "·";
+    this.putCell(proj.sx, proj.sy, proj.depth, ch, col, false);
   }
 
   /**
@@ -907,6 +1011,195 @@ export class GraphFramebuffer {
   }
 
   /**
+   * Stationary integer-locked inspection card with an animated perimeter specular
+   * rim shimmer, 1-cell Bayer-dithered drop shadow, opaque interior, and occluder isolation.
+   *
+   * Light travels smoothly along the border while every border glyph and text cell
+   * remains 100% stationary across frames.
+   */
+  drawStaticCard(
+    face: CardFace,
+    rect: StaticCardRect,
+    surface: CardSurface,
+    shimmerPhase = 0,
+  ): void {
+    const left = clamp(Math.floor(rect.left), 0, Math.max(0, this.width - 1));
+    const top = clamp(Math.floor(rect.top), 0, Math.max(0, this.height - 1));
+    const right = clamp(left + Math.floor(rect.width) - 1, left, this.width - 1);
+    const bottom = clamp(top + Math.floor(rect.height) - 1, top, this.height - 1);
+    const cardW = right - left + 1;
+    const cardH = bottom - top + 1;
+    if (cardW < 8 || cardH < 5) {
+      return;
+    }
+
+    const cardDepth = 0.22;
+    const shadowDepth = 0.24;
+    const textDepth = 0.2;
+    const accentRgb = face.accentRgb ?? surface.borderRgb;
+    const mutedRgb = surface.mutedRgb ?? mixRgb(surface.textRgb, surface.baseRgb, 0.45);
+    const shadowRgb = this.dark
+      ? scaleRgb(surface.borderRgb, 0.3)
+      : mixRgb(this.bgRgb, surface.borderRgb, 0.36);
+
+    // 1-cell Bayer-dithered drop shadow along right + 1 and bottom + 1.
+    const shadowRight = right + 1;
+    if (shadowRight < this.width) {
+      const syEnd = Math.min(this.height - 1, bottom + 1);
+      for (let cy = top + 1; cy <= syEnd; cy += 1) {
+        const ch = bayerThreshold(shadowRight, cy) < 0.5 ? "·" : " ";
+        this.putCell(shadowRight, cy, shadowDepth, ch, shadowRgb, false);
+      }
+    }
+    const shadowBottom = bottom + 1;
+    if (shadowBottom < this.height) {
+      const sxEnd = Math.min(this.width - 1, right + 1);
+      for (let cx = left + 1; cx <= sxEnd; cx += 1) {
+        const ch = bayerThreshold(cx, shadowBottom) < 0.5 ? "·" : " ";
+        this.putCell(cx, shadowBottom, shadowDepth, ch, shadowRgb, false);
+      }
+    }
+
+    // Perimeter rim shimmer and opaque interior fill.
+    const perimeter = Math.max(1, 2 * (cardW - 1) + 2 * (cardH - 1));
+    const waveAngle = shimmerPhase * 1.35;
+    const specTarget: Rgb = this.dark ? [255, 255, 255] : scaleRgb(accentRgb, 0.55);
+
+    for (let cy = top; cy <= bottom; cy += 1) {
+      const isTop = cy === top;
+      const isBottom = cy === bottom;
+      for (let cx = left; cx <= right; cx += 1) {
+        const isLeft = cx === left;
+        const isRight = cx === right;
+        if (isTop || isBottom || isLeft || isRight) {
+          let ch = "─";
+          let dist = 0;
+          if (isTop && isLeft) {
+            ch = "╭";
+            dist = 0;
+          } else if (isTop && isRight) {
+            ch = "╮";
+            dist = cardW - 1;
+          } else if (isBottom && isLeft) {
+            ch = "╰";
+            dist = 2 * (cardW - 1) + (cardH - 1);
+          } else if (isBottom && isRight) {
+            ch = "╯";
+            dist = cardW - 1 + (cardH - 1);
+          } else if (isTop) {
+            ch = "─";
+            dist = cx - left;
+          } else if (isRight) {
+            ch = "│";
+            dist = cardW - 1 + (cy - top);
+          } else if (isBottom) {
+            ch = "─";
+            dist = cardW - 1 + (cardH - 1) + (right - cx);
+          } else {
+            ch = "│";
+            dist = 2 * (cardW - 1) + (cardH - 1) + (bottom - cy);
+          }
+
+          const theta = (dist / perimeter) * Math.PI * 2;
+          const primaryWave = Math.max(0, Math.cos(theta - waveAngle)) ** 6;
+          const counterWave = Math.max(0, Math.cos(theta - waveAngle + Math.PI)) ** 4 * 0.35;
+          const isCorner = (isTop || isBottom) && (isLeft || isRight);
+          const sheen = clamp(
+            primaryWave * 0.85 + counterWave + (isTop ? 0.22 : 0) + (isCorner ? 0.16 : 0),
+            0,
+            1,
+          );
+
+          const baseRim = mixRgb(
+            surface.borderRgb,
+            accentRgb,
+            isTop ? 0.68 : isCorner ? 0.38 : 0.2,
+          );
+          const litRim = scaleRgb(baseRim, 0.78 + sheen * 0.5);
+          const specMix = clamp(primaryWave * 0.75 + (isTop && isCorner ? 0.18 : 0), 0, 0.82);
+          const finalRim = specMix > 0.02 ? mixRgb(litRim, specTarget, specMix) : litRim;
+          // Keep box-drawing border strokes unbolded so rounded glyphs stay uniform across all terminal fonts.
+          this.putCell(cx, cy, cardDepth, ch, finalRim, false);
+        } else {
+          this.putCell(cx, cy, cardDepth, " ", surface.baseRgb, false);
+        }
+      }
+    }
+
+    // Register exact card + shadow footprint as an occluder so zero 3D labels bleed through.
+    this.occluders.push({
+      minX: left,
+      maxX: Math.min(this.width - 1, right + 1),
+      minY: top,
+      maxY: Math.min(this.height - 1, bottom + 1),
+      depth: cardDepth,
+    });
+
+    // Write stationary text strictly inside the interior rectangle.
+    const innerTop = top + 1;
+    const innerBottom = bottom - 1;
+    const innerH = innerBottom - innerTop + 1;
+    const rowLeft = left + 2;
+    const rowRight = right - 2;
+    const rowW = rowRight - rowLeft + 1;
+    if (rowW < 4 || innerH < 2) {
+      return;
+    }
+
+    const writeCardRow = (rowIdx: number, text: string, rgb: Rgb, bold = false) => {
+      const y = innerTop + rowIdx;
+      if (y > innerBottom || y < 0 || y >= this.height) {
+        return;
+      }
+      const clean = sanitizeCellText(text);
+      const clipped = clean.length > rowW ? `${clean.slice(0, Math.max(1, rowW - 3))}...` : clean;
+      for (let i = 0; i < rowW; i += 1) {
+        const ch = i < clipped.length ? clipped[i] : " ";
+        this.putCell(rowLeft + i, y, textDepth, ch, rgb, bold && i < clipped.length);
+      }
+    };
+
+    let row = 0;
+    const cleanTitle = sanitizeCellText(face.title);
+    if (face.badge) {
+      const badgeStr = `[${sanitizeCellText(face.badge)}]`;
+      if (rowW >= badgeStr.length + 6) {
+        const maxTitleW = rowW - badgeStr.length - 2;
+        const clippedTitle =
+          cleanTitle.length > maxTitleW
+            ? `${cleanTitle.slice(0, Math.max(1, maxTitleW - 3))}...`
+            : cleanTitle;
+        const gap = Math.max(2, rowW - clippedTitle.length - badgeStr.length);
+        writeCardRow(row++, `${clippedTitle}${" ".repeat(gap)}${badgeStr}`, accentRgb, true);
+      } else {
+        writeCardRow(row++, `${cleanTitle}  ${badgeStr}`, accentRgb, true);
+      }
+    } else {
+      writeCardRow(row++, cleanTitle, accentRgb, true);
+    }
+
+    if (face.subtitle && row < innerH) {
+      writeCardRow(row++, face.subtitle, mutedRgb, false);
+    }
+    if (row < innerH) {
+      writeCardRow(row++, "─".repeat(rowW), surface.borderRgb, false);
+    }
+
+    const footerReserve = face.footer ? 2 : 0;
+    const maxBodyRow = Math.max(row, innerH - footerReserve);
+    for (const line of face.lines) {
+      if (row >= maxBodyRow) {
+        break;
+      }
+      writeCardRow(row++, line, surface.textRgb, false);
+    }
+
+    if (face.footer && innerH >= 3) {
+      writeCardRow(innerH - 1, face.footer, mutedRgb, false);
+    }
+  }
+
+  /**
    * Queue a screen-space label anchored at a 3D world point; resolved with collision checks.
    */
   drawLabel(pos: Vec3, text: string, rgb: Rgb, priority = 10, bold = false): void {
@@ -1056,6 +1349,7 @@ export class GraphFramebuffer {
 
       let row = "";
       let activeKey = "";
+      let activeBold = false;
       let hasAnyStyle = false;
 
       for (let x = 0; x < this.width; x += 1) {
@@ -1066,6 +1360,7 @@ export class GraphFramebuffer {
           if (activeKey !== "") {
             row += "\x1b[0m";
             activeKey = "";
+            activeBold = false;
           }
           row += " ";
           continue;
@@ -1076,17 +1371,23 @@ export class GraphFramebuffer {
         const bold = this.boldBuf[idx] === 1;
         const key = `${cr},${cg},${cb},${bold ? 1 : 0}`;
         if (key !== activeKey) {
-          if (activeKey !== "") {
+          if (activeBold && !bold) {
+            // Reset only when leaving bold so adjacent non-bold colors emit fg SGR alone.
             row += "\x1b[0m";
+            row += formatFgSgr([cr, cg, cb], this.colorDepth, false);
+          } else if (activeBold && bold) {
+            row += formatFgSgr([cr, cg, cb], this.colorDepth, false);
+          } else {
+            row += formatFgSgr([cr, cg, cb], this.colorDepth, bold);
           }
-          row += formatFgSgr([cr, cg, cb], this.colorDepth, bold);
           activeKey = key;
+          activeBold = bold;
           hasAnyStyle = true;
         }
         row += ch;
       }
 
-      if (activeKey !== "" || hasAnyStyle) {
+      if (activeKey !== "" || (hasAnyStyle && !row.endsWith("\x1b[0m"))) {
         row += "\x1b[0m";
       }
       lines[y] = row;

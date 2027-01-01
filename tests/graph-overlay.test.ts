@@ -463,4 +463,192 @@ describe("graph-overlay interactive state machine and headless fallback", () => 
     releaseOverlay?.();
     assert.equal(await first, true);
   });
+
+  it("keeps NodeCard border/text zero-jitter across ticks, supports t type cycling, [/] leaps, focus-first labels, and adaptive timer", async () => {
+    // Build a crowded 45-memory + 3-entity scope to verify focal lens, leaps, type filter, and card stability.
+    const memories = Array.from({ length: 45 }, (_, idx) => ({
+      memory_id: `00000000-0000-0000-0000-${String(idx + 10).padStart(12, "0")}`,
+      type: idx % 3 === 0 ? "decision" : idx % 3 === 1 ? "procedure" : "fact",
+      key: `crowded-memory-key-entry-${String(idx).padStart(2, "0")}`,
+      content: `Detailed memory body number ${idx} explaining architecture choice and invariants.`,
+      scope: "corvus",
+      confidence: 0.88,
+      importance: 0.5 + (idx % 10) * 0.04,
+      trust_level: "agent",
+      created_at: "2026-12-01T00:00:00Z",
+      is_relation: false,
+    }));
+    const relations = [
+      {
+        memory_id: "00000000-0000-0000-0000-000000000001",
+        subject: "corvus",
+        subject_norm: "corvus",
+        subject_type: "SERVICE",
+        predicate: "queries",
+        object: "mem-bridge",
+        object_norm: "mem-bridge",
+        object_type: "COMPONENT",
+        aliases: [],
+        triple: "(corvus) --[queries]--> (mem-bridge)",
+        content: "corvus queries mem-bridge",
+        scope: "corvus",
+        confidence: 0.9,
+        importance: 0.95,
+        created_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        memory_id: "00000000-0000-0000-0000-000000000002",
+        subject: "mem-bridge",
+        subject_norm: "mem-bridge",
+        subject_type: "COMPONENT",
+        predicate: "reads",
+        object: "DuckDB",
+        object_norm: "duckdb",
+        object_type: "DB",
+        aliases: [],
+        triple: "(mem-bridge) --[reads]--> (DuckDB)",
+        content: "mem-bridge reads DuckDB",
+        scope: "corvus",
+        confidence: 0.9,
+        importance: 0.9,
+        created_at: "2026-12-01T00:01:00Z",
+      },
+    ];
+    const crowdedAtlas = {
+      degraded: false,
+      retrieval_id: "ret-crowd",
+      request_event_id: "ev-crowd",
+      strategy: "memory_atlas_v1",
+      project: "corvus",
+      scopes: ["corvus"],
+      detected_stacks: [],
+      clusters: [
+        {
+          scope: "corvus",
+          kind: "project",
+          detected: false,
+          memory_count: 45,
+          relation_count: 2,
+          entity_count: 3,
+        },
+      ],
+      memories,
+      relations,
+      total_memories: 45,
+      total_relations: 2,
+      limit: 250,
+    };
+
+    const { bridge } = makeFakeBridge(() => ({ ok: true, result: crowdedAtlas }));
+    const ctx: OmpContext = {
+      cwd: "/tmp/corvus",
+      hasUI: true,
+      sessionManager: new StubSessionManager("sid-crowd"),
+    };
+
+    let fakeNow = 20_000;
+    const ctrl = createGraphView(
+      ctx,
+      bridge,
+      { requestRender: () => {}, size: () => ({ rows: 28, columns: 100 }) },
+      { depth: "truecolor", dark: true },
+      () => {},
+      { now: () => fakeNow },
+    );
+    await flushMicrotasks();
+
+    // Settled initial galaxy runs at calm idle cadence (50ms).
+    assert.equal(ctrl.getState().timerActive, true);
+    assert.equal(ctrl.getState().timerIntervalMs, 50);
+
+    // Dive into crowded cluster -> spring activates 33ms cadence.
+    ctrl.view.handleInput?.("\r");
+    assert.equal(ctrl.getState().mode, "cluster");
+    assert.equal(ctrl.getState().timerIntervalMs, 33);
+
+    // Let spring settle -> steps back down to 50ms idle cadence.
+    fakeNow += 1_500;
+    const clusterFrame = ctrl.view.render(100);
+    assert.equal(ctrl.getState().timerIntervalMs, 50);
+
+    // Focus-first labels: distant memory keys must NOT clutter the canvas, while HUD shows fullLabel.
+    const canvasPlain = clusterFrame.slice(1, -2).map(stripAnsi).join("\n");
+    const hudPlain = stripAnsi(clusterFrame[clusterFrame.length - 2]);
+    assert.ok(canvasPlain.includes("★ corvus"));
+    assert.ok(canvasPlain.includes("▸ "));
+    assert.ok(!canvasPlain.includes("crowded-memory-key-entry-25"));
+    assert.ok(hudPlain.includes("[1/48]"));
+
+    // Fast leaps with `]` (+5) and `[` (-5).
+    ctrl.view.handleInput?.("]");
+    assert.equal(ctrl.getState().selectedBodyIndex, 5);
+    const leapedHud = stripAnsi(ctrl.view.render(100)[clusterFrame.length - 2]);
+    assert.ok(
+      leapedHud.includes("crowded-memory-key-entry-"),
+      "HUD should show full untruncated key",
+    );
+    ctrl.view.handleInput?.("[");
+    assert.equal(ctrl.getState().selectedBodyIndex, 0);
+
+    // `t` cycles typeFilter across non-empty types and displays header pill.
+    assert.equal(ctrl.getState().typeFilter, "all");
+    ctrl.view.handleInput?.("t");
+    assert.equal(ctrl.getState().typeFilter, "entity");
+    const entityHeader = stripAnsi(ctrl.view.render(100)[0]);
+    assert.ok(entityHeader.includes("type:entity"));
+    ctrl.view.handleInput?.("t");
+    assert.equal(ctrl.getState().typeFilter, "decision");
+    const decHeader = stripAnsi(ctrl.view.render(100)[0]);
+    assert.ok(decHeader.includes("type:decision"));
+
+    // Open NodeCard and verify zero border/text jitter across advancing ticks.
+    ctrl.view.handleInput?.("\r");
+    assert.equal(ctrl.getState().mode, "card");
+    fakeNow += 1_500; // settle spring so background drift continues while card is open
+
+    const extractCardBox = (lines: string[]): string[] => {
+      const plain = lines.map(stripAnsi);
+      const topIdx = plain.findIndex((l) => l.includes("╭") && l.includes("╮"));
+      const botIdx = plain.findIndex((l) => l.includes("╰") && l.includes("╯"));
+      assert.ok(topIdx > 0 && botIdx > topIdx, "card box corners must be present");
+      const leftCol = plain[topIdx].indexOf("╭");
+      const rightCol = plain[topIdx].indexOf("╮");
+      return plain.slice(topIdx, botIdx + 1).map((l) => l.slice(leftCol, rightCol + 1));
+    };
+
+    const cardFrame0 = ctrl.view.render(100);
+    const box0 = extractCardBox(cardFrame0);
+    fakeNow += 180;
+    const cardFrame1 = ctrl.view.render(100);
+    const box1 = extractCardBox(cardFrame1);
+    fakeNow += 420;
+    const cardFrame2 = ctrl.view.render(100);
+    const box2 = extractCardBox(cardFrame2);
+
+    assert.deepEqual(box1, box0, "card border and text cells must not shift across ticks");
+    assert.deepEqual(box2, box0, "card border and text cells must not shift across ticks");
+
+    // Top border ANSI colors shimmer across ticks while unpaused.
+    const topIdx = cardFrame0.map(stripAnsi).findIndex((l) => l.includes("╭"));
+    assert.notEqual(
+      cardFrame0[topIdx],
+      cardFrame2[topIdx],
+      "rim shimmer should animate border color",
+    );
+
+    // Space freezes both background drift and rim shimmer, stopping the timer once settled.
+    ctrl.view.handleInput?.(" ");
+    assert.equal(ctrl.getState().paused, true);
+    assert.equal(ctrl.getState().timerActive, false);
+    assert.equal(ctrl.getState().timerIntervalMs, null);
+
+    const frozenA = ctrl.view.render(100);
+    fakeNow += 500;
+    const frozenB = ctrl.view.render(100);
+    assert.deepEqual(frozenB, frozenA, "paused card frame must be completely frozen");
+
+    // Clean disposal.
+    ctrl.view.dispose?.();
+    assert.equal(ctrl.getState().timerActive, false);
+  });
 });

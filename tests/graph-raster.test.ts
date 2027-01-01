@@ -158,4 +158,140 @@ describe("graph-raster 3D Bayer framebuffer", () => {
     assert.ok(centerLine.includes("\x1b["));
     assert.ok(!centerLine.includes(";250;40;40m"));
   });
+
+  it("keeps drawStaticCard border and text positions 100% invariant across shimmerPhase while occluding background labels", () => {
+    const phases = [0, 0.75, 1.9, 3.4];
+    const plainFrames: string[] = [];
+    const rawFrames: string[] = [];
+
+    for (const phase of phases) {
+      const fb = new GraphFramebuffer({
+        width: 72,
+        height: 20,
+        camera: makeCamera(),
+        theme: { depth: "truecolor", dark: true },
+      });
+      fb.drawOrb([0, 0, 0], 0.5, [84, 244, 142], 0.8);
+      // Background label inside card rect at depth > 0.25 must be occluded.
+      fb.drawScreenLabel(36, 10, 2.5, "SHOULD_BE_OCCLUDED", [255, 100, 100], 99, true);
+      // Label outside card rect remains visible.
+      fb.drawScreenLabel(36, 1, 2.5, "OUTSIDE_VISIBLE", [200, 220, 240], 90, false);
+
+      fb.drawStaticCard(
+        {
+          title: "corvus-long-entity-title",
+          subtitle: "SERVICE · 4 rels",
+          badge: "ENTITY",
+          lines: [
+            "Scope: corvus  |  Mentions: 4",
+            "• (corvus) --[queries]--> (mem-bridge)",
+            "  imp=0.90 conf=0.95",
+          ],
+          footer: "↑/↓ scroll · Esc close",
+          accentRgb: [84, 244, 142],
+        },
+        { left: 10, top: 4, width: 52, height: 13 },
+        {
+          baseRgb: [20, 28, 44],
+          borderRgb: [96, 146, 186],
+          textRgb: [234, 242, 252],
+          mutedRgb: [146, 166, 194],
+        },
+        phase,
+      );
+
+      const lines = fb.toLines();
+      assert.equal(lines.length, 20);
+      for (const line of lines) {
+        assert.equal(visibleWidth(line), 72);
+        if (line.includes("\x1b[")) {
+          assert.ok(line.endsWith("\x1b[0m"));
+        }
+      }
+      const plain = lines.map(stripAnsi).join("\n");
+      assert.ok(plain.includes("╭"));
+      assert.ok(plain.includes("╯"));
+      assert.ok(plain.includes("corvus-long-entity-title"));
+      assert.ok(plain.includes("[ENTITY]"));
+      assert.ok(plain.includes("OUTSIDE_VISIBLE"));
+      assert.ok(!plain.includes("SHOULD_BE_OCCLUDED"));
+
+      plainFrames.push(plain);
+      rawFrames.push(lines.join("\n"));
+    }
+
+    // Every character cell across the entire frame is stationary across shimmer phases.
+    for (let i = 1; i < plainFrames.length; i += 1) {
+      assert.equal(plainFrames[i], plainFrames[0]);
+    }
+    // Perimeter shimmer changes the ANSI color sequence on the border.
+    assert.notEqual(rawFrames[0], rawFrames[2]);
+  });
+
+  it("renders drawEclipseBackdrop and drawStipplePoint with strict width and reset invariants", () => {
+    for (const dark of [true, false]) {
+      for (const [width, height] of [
+        [68, 20],
+        [116, 32],
+      ] as const) {
+        const fb = new GraphFramebuffer({
+          width,
+          height,
+          camera: makeCamera({ yaw: 0.4, pitch: 0.25 }),
+          theme: { depth: "truecolor", dark },
+        });
+        fb.drawEclipseBackdrop(1.5, [84, 244, 142], [64, 212, 238]);
+        fb.drawStipplePoint([1.5, 0.1, 1.2], [112, 194, 252], false);
+        fb.drawStipplePoint([-1.8, -0.1, -1.4], [248, 194, 84], true);
+
+        const lines = fb.toLines();
+        assert.equal(lines.length, height);
+        for (const line of lines) {
+          assert.equal(visibleWidth(line), width);
+          if (line.includes("\x1b[")) {
+            assert.ok(line.endsWith("\x1b[0m"));
+          }
+        }
+        const plain = lines.map(stripAnsi).join("\n");
+        assert.ok(plain.includes("+"), "eclipse backdrop should emit architectural + grid");
+        assert.ok(/[·.,:+*]/.test(plain), "eclipse backdrop should emit stippled corona");
+        assert.ok(/[·◦]/.test(plain), "stipple points should emit orbital markers");
+      }
+    }
+  });
+
+  it("emits diffed SGR without redundant resets between adjacent non-bold colors, resetting cleanly when leaving bold", () => {
+    const fb = new GraphFramebuffer({
+      width: 20,
+      height: 6,
+      camera: makeCamera(),
+      theme: { depth: "truecolor", dark: true },
+    });
+    // Row 2: three adjacent non-bold colored cells (no intermediate \x1b[0m allowed).
+    fb.putCell(2, 2, 1, "a", [200, 40, 40], false);
+    fb.putCell(3, 2, 1, "b", [40, 200, 40], false);
+    fb.putCell(4, 2, 1, "c", [40, 40, 200], false);
+
+    // Row 3: bold cell followed immediately by non-bold cell (must emit \x1b[0m when leaving bold).
+    fb.putCell(2, 3, 1, "X", [255, 255, 255], true);
+    fb.putCell(3, 3, 1, "y", [120, 180, 240], false);
+
+    const lines = fb.toLines();
+    const row2 = lines[2];
+    const row3 = lines[3];
+
+    assert.equal(visibleWidth(row2), 20);
+    assert.ok(row2.endsWith("\x1b[0m"));
+    assert.ok(
+      row2.includes("a\x1b[38;2;40;200;40mb\x1b[38;2;40;40;200mc"),
+      `expected diffed SGR without intermediate reset, got: ${JSON.stringify(row2)}`,
+    );
+
+    assert.equal(visibleWidth(row3), 20);
+    assert.ok(row3.endsWith("\x1b[0m"));
+    assert.ok(
+      row3.includes("\x1b[1;38;2;255;255;255mX\x1b[0m\x1b[38;2;120;180;240my"),
+      `expected reset when leaving bold, got: ${JSON.stringify(row3)}`,
+    );
+  });
 });
