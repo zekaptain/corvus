@@ -57,6 +57,9 @@ export interface OmpTheme {
   fg?: (color: string, text: string) => string;
   bold?: (text: string) => string;
   italic?: (text: string) => string;
+  hex?: (color: string) => string;
+  dark?: boolean;
+  depth?: string;
 }
 
 export interface OmpCustomView {

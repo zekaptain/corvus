@@ -22,6 +22,7 @@ import {
   toPerTurnRecallConfig,
   toSessionStartConfig,
 } from "./config.ts";
+import { CORVUS_GRAPH_SHORTCUT, openGraphOverlay } from "./graph-overlay.ts";
 import { OmpMapper } from "./mapper.ts";
 import {
   type FailureReporter,
@@ -222,6 +223,23 @@ export function createRuntime(
                 host.warnOnce(
                   "overlay",
                   `corvus: failed to open injection overlay (${err instanceof Error ? err.message : err})`,
+                );
+              });
+            },
+          });
+          pi.registerShortcut(CORVUS_GRAPH_SHORTCUT, {
+            description: "Open Corvus 3D memory graph",
+            handler: (ctx) => {
+              host.rememberContext(ctx);
+              if (isSubagentContext(ctx)) {
+                return undefined;
+              }
+              return openGraphOverlay(ctx, bridge, {
+                disabledReason: configError,
+              }).catch((err) => {
+                host.warnOnce(
+                  "graph-overlay",
+                  `corvus: failed to open memory graph (${err instanceof Error ? err.message : err})`,
                 );
               });
             },

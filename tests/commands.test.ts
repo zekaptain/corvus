@@ -107,6 +107,10 @@ describe("/corvus slash command (MEM-43)", () => {
       getCorvusArgumentCompletions("capture ").map((c) => c.value),
       ["capture status", "capture on", "capture off"],
     );
+    assert.deepEqual(
+      getCorvusArgumentCompletions("graph").map((c) => c.value),
+      ["graph", "graph all"],
+    );
     assert.deepEqual(getCorvusArgumentCompletions("nope"), []);
   });
 
@@ -766,5 +770,128 @@ describe("/corvus slash command (MEM-43)", () => {
 
     const cmdRecords = mapper.handle("message_end", { message: cmdMsg }, ctx, 1);
     assert.deepEqual(cmdRecords, []);
+  });
+
+  it("opens 3D graph overlay for /corvus graph & Alt+Shift+G and falls back to text when headless", async () => {
+    const memBin = writeFakeRecordsSink(tmpDir);
+    const seenArgs: Array<Record<string, unknown>> = [];
+    const bridge = new InMemoryBridge({
+      handlers: {
+        memory_atlas: ({ args }) => {
+          seenArgs.push(args);
+          return {
+            ok: true,
+            result: {
+              degraded: false,
+              retrieval_id: "ret-graph-cmd",
+              request_event_id: "ev-graph-cmd",
+              strategy: "memory_atlas_v1",
+              project: "p",
+              scopes: Array.isArray(args.scopes) ? args.scopes : ["global", "p", "stack:*"],
+              detected_stacks: ["stack:typescript"],
+              clusters: [
+                {
+                  scope: "p",
+                  kind: "project",
+                  detected: false,
+                  memory_count: 2,
+                  relation_count: 1,
+                  entity_count: 2,
+                },
+              ],
+              memories: [
+                {
+                  memory_id: "00000000-0000-0000-0000-0000000000a1",
+                  type: "fact",
+                  key: "a|uses|b",
+                  content: "Alpha uses Beta",
+                  scope: "p",
+                  confidence: 0.9,
+                  importance: 0.9,
+                  trust_level: "agent",
+                  created_at: "2026-12-01T00:00:00Z",
+                  is_relation: true,
+                },
+                {
+                  memory_id: "00000000-0000-0000-0000-0000000000a2",
+                  type: "decision",
+                  key: null,
+                  content: "Ship 3D memory graph",
+                  scope: "p",
+                  confidence: 0.9,
+                  importance: 0.85,
+                  trust_level: "user",
+                  created_at: "2026-12-01T00:01:00Z",
+                  is_relation: false,
+                },
+              ],
+              relations: [
+                {
+                  memory_id: "00000000-0000-0000-0000-0000000000a1",
+                  subject: "Alpha",
+                  subject_norm: "alpha",
+                  subject_type: "SERVICE",
+                  predicate: "uses",
+                  object: "Beta",
+                  object_norm: "beta",
+                  object_type: "DB",
+                  aliases: [],
+                  triple: "(Alpha) --[uses]--> (Beta)",
+                  content: "Alpha uses Beta",
+                  scope: "p",
+                  confidence: 0.9,
+                  importance: 0.9,
+                  created_at: "2026-12-01T00:00:00Z",
+                },
+              ],
+              total_memories: 2,
+              total_relations: 1,
+              limit: 250,
+            },
+          };
+        },
+      },
+    });
+    const { pi, cmd } = setupCommand({ config: { mem: memBin }, bridge });
+    const sm = new FakeSessionManager("sid-graph-cmd");
+
+    // Registers Alt+Shift+G shortcut alongside Alt+Shift+M.
+    assert.equal(pi.shortcuts.has("alt+shift+g"), true);
+
+    // Interactive UI opens fullscreen overlay cleanly.
+    let openedFullscreen = false;
+    const uiCtx: OmpContext = {
+      cwd: "/tmp/p",
+      hasUI: true,
+      sessionManager: sm,
+      ui: {
+        custom: (factory, opts) =>
+          new Promise((resolve) => {
+            openedFullscreen = Boolean(opts?.overlay && opts?.fullscreen);
+            const view = factory(
+              { requestRender: () => undefined, size: () => ({ columns: 84, rows: 24 }) },
+              { depth: "plain" },
+              undefined,
+              resolve,
+            );
+            view.render(84);
+            view.handleInput?.("q");
+          }),
+      },
+    };
+    const uiRes = await cmd.handler("graph", uiCtx);
+    assert.equal(openedFullscreen, true);
+    assert.equal(uiRes.content, "");
+
+    // Headless `/corvus graph all` queries with scopes=["*"] and emits text summary.
+    const headlessRes = await cmd.handler("graph all", {
+      cwd: "/tmp/p",
+      hasUI: false,
+      sessionManager: sm,
+    });
+    assert.match(headlessRes.content, /Corvus Memory Graph/);
+    assert.match(headlessRes.content, /\(Alpha\) --\[uses\]--> \(Beta\)/);
+    assert.match(headlessRes.content, /Ship 3D memory graph/);
+    assert.deepEqual(seenArgs[seenArgs.length - 1]?.scopes, ["*"]);
   });
 });
