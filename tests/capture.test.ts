@@ -1423,4 +1423,340 @@ setTimeout(() => {}, 20);
     const customRecords = mapper.handle("message_end", { message: injectedCustomMsg }, ctx, 1);
     assert.deepEqual(customRecords, []);
   });
+
+  it("extracts single-command omp 19.9.1 bash toolCommands with exact field parity", () => {
+    const mapper = new OmpMapper({ clock: fixedClock() });
+    const sid = "sid-tool-commands-single";
+    const sm = new FakeSessionManager(sid, "/tmp/tool-commands-single.jsonl");
+    const ctx = makeCtx(sm);
+
+    mapper.handle("session_start", {}, ctx, 1);
+
+    const retrievalId = "00000000-0000-4000-8000-000000000aaa";
+    const memoryId = "00000000-0000-4000-8000-000000000bbb";
+    const rawContent = [{ type: "text", text: JSON.stringify({ retrieval_id: retrievalId }) }];
+    const structuredContent = {
+      degraded: false,
+      retrieval_id: retrievalId,
+      candidates: 1,
+      items: [{ memory_id: memoryId }],
+    };
+
+    const records = mapper.handle(
+      "message_end",
+      {
+        message: {
+          role: "toolResult",
+          toolCallId: "bash_single_1",
+          toolName: "bash",
+          isError: false,
+          timestamp: 1795575580000,
+          content: [{ type: "text", text: "ok" }],
+          details: {
+            toolCommands: [
+              {
+                tool: "mcp__agent_memory_recall",
+                mode: "execute",
+                exitCode: 0,
+                args: { query: "server port" },
+                inner: {
+                  serverName: "agent-memory",
+                  mcpToolName: "recall",
+                  isError: false,
+                  rawContent,
+                  structuredContent,
+                },
+              },
+            ],
+          },
+        },
+      },
+      ctx,
+      1,
+    );
+
+    assert.equal(records.length, 1);
+    const tr = records[0];
+    assert.equal(tr.kind, "tool_result");
+    assert.equal(tr.source_key, "bash_single_1");
+    assert.equal(tr.payload?.tool_name, "bash");
+    assert.equal(tr.payload?.is_error, false);
+    assert.equal(tr.payload?.mcp_server, undefined);
+    assert.equal(tr.payload?.mcp_tool_name, undefined);
+    assert.equal(tr.payload?.extension, undefined);
+    assert.equal(tr.payload?.memory_op, undefined);
+    assert.deepEqual(tr.payload?.tool_commands, [
+      {
+        tool: "mcp__agent_memory_recall",
+        mode: "execute",
+        exit_code: 0,
+        has_inner: true,
+        args: { query: "server port" },
+        mcp_server: "agent-memory",
+        mcp_tool_name: "recall",
+        is_error: false,
+        raw_content: rawContent,
+        structured_content: structuredContent,
+      },
+    ]);
+  });
+
+  it("preserves order and index across multi-command toolCommands including help mode", () => {
+    const mapper = new OmpMapper({ clock: fixedClock() });
+    const sid = "sid-tool-commands-multi";
+    const sm = new FakeSessionManager(sid, "/tmp/tool-commands-multi.jsonl");
+    const ctx = makeCtx(sm);
+
+    mapper.handle("session_start", {}, ctx, 1);
+
+    const records = mapper.handle(
+      "message_end",
+      {
+        message: {
+          role: "toolResult",
+          toolCallId: "bash_multi_1",
+          toolName: "bash",
+          isError: false,
+          timestamp: 1795575581000,
+          content: [{ type: "text", text: "help and execute output" }],
+          details: {
+            toolCommands: [
+              {
+                tool: "mcp__agent_memory_recall",
+                mode: "help",
+                exitCode: 0,
+                args: {},
+                inner: {
+                  serverName: "agent-memory",
+                  mcpToolName: "recall",
+                  isError: false,
+                  rawContent: [{ type: "text", text: "usage" }],
+                },
+              },
+              {
+                tool: "mcp__agent_memory_recall",
+                mode: "execute",
+                exitCode: 0,
+                args: { query: "port" },
+                inner: {
+                  serverName: "agent-memory",
+                  mcpToolName: "recall",
+                  isError: false,
+                  structuredContent: { retrieval_id: "ret-1", candidates: 1 },
+                },
+              },
+              {
+                tool: "mcp__agent_memory_cite",
+                mode: "execute",
+                exitCode: 0,
+                args: { retrieval_id: "ret-1", memory_ids: ["mem-1"] },
+                inner: {
+                  serverName: "agent-memory",
+                  mcpToolName: "cite",
+                  isError: false,
+                  structuredContent: { recorded: 1 },
+                },
+              },
+            ],
+          },
+        },
+      },
+      ctx,
+      1,
+    );
+
+    assert.equal(records.length, 1);
+    const cmds = records[0].payload?.tool_commands as Record<string, unknown>[];
+    assert.equal(cmds.length, 3);
+    assert.equal(cmds[0].mode, "help");
+    assert.equal(cmds[0].has_inner, true);
+    assert.deepEqual(cmds[0].args, {});
+    assert.equal("structured_content" in cmds[0], false);
+    assert.equal(cmds[1].mode, "execute");
+    assert.equal(cmds[1].mcp_tool_name, "recall");
+    assert.deepEqual(cmds[1].structured_content, { retrieval_id: "ret-1", candidates: 1 });
+    assert.equal(cmds[2].mode, "execute");
+    assert.equal(cmds[2].mcp_tool_name, "cite");
+    assert.deepEqual(cmds[2].structured_content, { recorded: 1 });
+  });
+
+  it("emits has_inner: false without MCP metadata for pre-dispatch CLI arg errors", () => {
+    const mapper = new OmpMapper({ clock: fixedClock() });
+    const sid = "sid-tool-commands-predispatch";
+    const sm = new FakeSessionManager(sid, "/tmp/tool-commands-predispatch.jsonl");
+    const ctx = makeCtx(sm);
+
+    mapper.handle("session_start", {}, ctx, 1);
+
+    const records = mapper.handle(
+      "message_end",
+      {
+        message: {
+          role: "toolResult",
+          toolCallId: "bash_err_1",
+          toolName: "bash",
+          isError: true,
+          timestamp: 1795575582000,
+          content: [{ type: "text", text: "error: missing required argument" }],
+          details: {
+            toolCommands: [
+              {
+                tool: "mcp__agent_memory_recall",
+                mode: "execute",
+                exitCode: 2,
+                args: {},
+              },
+              {
+                tool: "mcp__agent_memory_cite",
+                mode: "execute",
+                exitCode: 2,
+                args: {},
+                inner: null,
+              },
+              {
+                tool: "mcp__agent_memory_recall",
+                mode: "execute",
+                exitCode: 1,
+                args: { query: "boom" },
+                inner: {
+                  serverName: "agent-memory",
+                  mcpToolName: "recall",
+                  isError: true,
+                },
+              },
+            ],
+          },
+        },
+      },
+      ctx,
+      1,
+    );
+
+    assert.equal(records.length, 1);
+    const cmds = records[0].payload?.tool_commands as Record<string, unknown>[];
+    assert.equal(cmds.length, 3);
+    assert.deepEqual(cmds[0], {
+      tool: "mcp__agent_memory_recall",
+      mode: "execute",
+      exit_code: 2,
+      has_inner: false,
+      args: {},
+    });
+    assert.deepEqual(cmds[1], {
+      tool: "mcp__agent_memory_cite",
+      mode: "execute",
+      exit_code: 2,
+      has_inner: false,
+      args: {},
+    });
+    assert.deepEqual(cmds[2], {
+      tool: "mcp__agent_memory_recall",
+      mode: "execute",
+      exit_code: 1,
+      has_inner: true,
+      args: { query: "boom" },
+      mcp_server: "agent-memory",
+      mcp_tool_name: "recall",
+      is_error: true,
+    });
+  });
+
+  it("handles malformed or non-array details.toolCommands defensively and preserves top-level MCP metadata", () => {
+    const mapper = new OmpMapper({ clock: fixedClock() });
+    const sid = "sid-tool-commands-malformed";
+    const sm = new FakeSessionManager(sid, "/tmp/tool-commands-malformed.jsonl");
+    const ctx = makeCtx(sm);
+
+    mapper.handle("session_start", {}, ctx, 1);
+
+    const malformedDetails: unknown[] = [
+      "not-an-object",
+      ["not-an-object"],
+      null,
+      { toolCommands: "not-an-array" },
+      { toolCommands: { tool: "bad" } },
+      { toolCommands: null },
+      { toolCommands: [] },
+      { toolCommands: [null, "bad", 42, []] },
+    ];
+
+    malformedDetails.forEach((details, idx) => {
+      const records = mapper.handle(
+        "message_end",
+        {
+          message: {
+            role: "toolResult",
+            toolCallId: `bash_bad_${idx}`,
+            toolName: "bash",
+            isError: false,
+            timestamp: 1795575583000 + idx,
+            content: [{ type: "text", text: "ok" }],
+            details: details as Record<string, unknown>,
+          },
+        },
+        ctx,
+        1,
+      );
+      assert.equal(records.length, 1);
+      assert.equal("tool_commands" in (records[0].payload ?? {}), false);
+    });
+
+    // Preserves top-level serverName/mcpToolName alongside filtered/sanitized toolCommands.
+    const mixed = mapper.handle(
+      "message_end",
+      {
+        message: {
+          role: "toolResult",
+          toolCallId: "bash_mixed_1",
+          toolName: "bash",
+          isError: false,
+          timestamp: 1795575584000,
+          content: [{ type: "text", text: "ok" }],
+          details: {
+            serverName: "top-server",
+            mcpToolName: "top-tool",
+            toolCommands: [
+              null,
+              "ignored",
+              {
+                tool: 123,
+                mode: false,
+                exitCode: true,
+                args: ["positional"],
+                inner: "not-a-map",
+              },
+              {
+                tool: "mcp__agent_memory_recall",
+                exitCode: 1.5,
+                args: null,
+                inner: {
+                  serverName: 99,
+                  mcpToolName: null,
+                  isError: null,
+                  rawContent: null,
+                  structuredContent: undefined,
+                },
+              },
+            ],
+          },
+        },
+      },
+      ctx,
+      1,
+    );
+
+    assert.equal(mixed.length, 1);
+    assert.equal(mixed[0].payload?.mcp_server, "top-server");
+    assert.equal(mixed[0].payload?.mcp_tool_name, "top-tool");
+    assert.deepEqual(mixed[0].payload?.tool_commands, [
+      {
+        has_inner: false,
+        args: ["positional"],
+      },
+      {
+        tool: "mcp__agent_memory_recall",
+        has_inner: true,
+      },
+    ]);
+  });
 });

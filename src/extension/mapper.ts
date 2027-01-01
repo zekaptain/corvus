@@ -270,6 +270,10 @@ function pickUsage(
   return Object.keys(picked).length > 0 ? picked : undefined;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function compactObject(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
@@ -278,6 +282,55 @@ function compactObject(obj: Record<string, unknown>): Record<string, unknown> {
     }
   }
   return out;
+}
+
+/**
+ * Extract structured MCP tool-command entries from omp 19.9.1 bash `toolResult.details`.
+ *
+ * Mirrors `agent-memory`'s `omp_transcript.py` `_extract_tool_commands` field-for-field so
+ * live `mem records` capture and JSONL transcript import produce identical `tool_commands`
+ * payloads (including `mode` and explicit `has_inner`).
+ */
+function extractToolCommands(details: unknown): Record<string, unknown>[] | undefined {
+  if (!isRecord(details)) {
+    return undefined;
+  }
+  const rawCommands = details.toolCommands;
+  if (!Array.isArray(rawCommands)) {
+    return undefined;
+  }
+  const extracted: Record<string, unknown>[] = [];
+  for (const item of rawCommands) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const inner = item.inner;
+    const hasInner = isRecord(inner);
+    const innerMap = hasInner ? inner : undefined;
+    const exitCode = item.exitCode;
+    const args = item.args;
+    const entry = compactObject({
+      tool: typeof item.tool === "string" ? item.tool : undefined,
+      mode: typeof item.mode === "string" ? item.mode : undefined,
+      exit_code: typeof exitCode === "number" && Number.isInteger(exitCode) ? exitCode : undefined,
+      has_inner: hasInner,
+      args: isRecord(args) ? { ...args } : args,
+      mcp_server:
+        innerMap && typeof innerMap.serverName === "string" ? innerMap.serverName : undefined,
+      mcp_tool_name:
+        innerMap && typeof innerMap.mcpToolName === "string" ? innerMap.mcpToolName : undefined,
+      is_error:
+        innerMap && innerMap.isError !== undefined && innerMap.isError !== null
+          ? Boolean(innerMap.isError)
+          : undefined,
+      raw_content: innerMap?.rawContent,
+      structured_content: innerMap?.structuredContent,
+    });
+    if (Object.keys(entry).length > 0) {
+      extracted.push(entry);
+    }
+  }
+  return extracted.length > 0 ? extracted : undefined;
 }
 
 export class OmpMapper {
@@ -621,6 +674,7 @@ export class OmpMapper {
       details && typeof details.serverName === "string" ? details.serverName : undefined;
     const mcpToolName =
       details && typeof details.mcpToolName === "string" ? details.mcpToolName : undefined;
+    const toolCommands = extractToolCommands(details);
     const isCorvusTool = Boolean(
       msg.toolName && CORVUS_NATIVE_TOOLS.has(msg.toolName) && !mcpServer,
     );
@@ -639,6 +693,7 @@ export class OmpMapper {
             is_error: Boolean(msg.isError),
             mcp_server: mcpServer,
             mcp_tool_name: mcpToolName,
+            tool_commands: toolCommands,
             extension: isCorvusTool ? "corvus" : undefined,
             memory_op: isCorvusTool ? msg.toolName : undefined,
             message_id: entryId,
