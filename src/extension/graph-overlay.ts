@@ -284,6 +284,45 @@ export function formatGraphDocumentText(doc: GraphTextDocument): string {
   return [`${doc.title} (${doc.subtitle})`, "---", ...doc.lines].join("\n");
 }
 
+/**
+ * Format metadata fields into equally spaced columns and rows within `width` so
+ * column dividers align vertically across rows instead of compressing to content length.
+ */
+export function formatMetaGrid(
+  items: readonly string[],
+  width: number,
+  columns: number,
+  separator = " │ ",
+): string[] {
+  const cleanItems = items.map((item) => sanitizeCellText(item));
+  const cols = Math.max(1, Math.min(columns, cleanItems.length));
+  const maxW = Math.max(8, Math.floor(width));
+  if (cols === 1) {
+    return cleanItems.map((cell) =>
+      cell.length > maxW ? `${cell.slice(0, Math.max(1, maxW - 1))}…` : cell,
+    );
+  }
+
+  const sepWidth = separator.length * (cols - 1);
+  const colWidth = Math.floor((maxW - sepWidth) / cols);
+  if (colWidth < 8) {
+    return cleanItems.map((cell) =>
+      cell.length > maxW ? `${cell.slice(0, Math.max(1, maxW - 1))}…` : cell,
+    );
+  }
+
+  const lines: string[] = [];
+  for (let i = 0; i < cleanItems.length; i += cols) {
+    const rowCells = cleanItems.slice(i, i + cols);
+    const formatted = rowCells.map((cell, idx) => {
+      const clipped =
+        cell.length > colWidth ? `${cell.slice(0, Math.max(1, colWidth - 1))}…` : cell;
+      return idx < rowCells.length - 1 ? clipped.padEnd(colWidth, " ") : clipped;
+    });
+    lines.push(formatted.join(separator));
+  }
+  return lines;
+}
 function wrapText(text: string, width: number): string[] {
   const maxW = Math.max(8, Math.floor(width));
   const paragraphs = sanitizeCellText(text).split(/\r?\n/);
@@ -878,11 +917,13 @@ export function createGraphView(
 
   const buildNodeCardLines = (body: OrbitBody, wrapWidth: number): string[] => {
     const lines: string[] = [];
+    const colSep = resolveColorDepth(theme) === "plain" ? " | " : " │ ";
     if (body.kind === "entity") {
-      lines.push(`Scope: ${body.scope}  |  Mentions: ${body.mentionCount}`);
-      if (body.entityType) {
-        lines.push(`Type: ${body.entityType}`);
-      }
+      const entityMeta = body.entityType
+        ? [`Scope: ${body.scope}`, `Type: ${body.entityType}`, `Mentions: ${body.mentionCount}`]
+        : [`Scope: ${body.scope}`, `Mentions: ${body.mentionCount}`];
+      const entityCols = wrapWidth >= 60 ? Math.min(3, entityMeta.length) : wrapWidth >= 36 ? 2 : 1;
+      lines.push(...formatMetaGrid(entityMeta, wrapWidth, entityCols, colSep));
       if (body.aliases && body.aliases.length > 0) {
         lines.push(...wrapText(`Aliases: ${body.aliases.join(", ")}`, wrapWidth));
       }
@@ -907,15 +948,53 @@ export function createGraphView(
       return ["No memory details available."];
     }
     const shortId = mem.memory_id.slice(-8);
-    if (wrapWidth < 56) {
-      lines.push(`${mem.scope} · ${mem.type} · [mem:${shortId}]`);
+    if (wrapWidth >= 60) {
       lines.push(
-        `Imp ${mem.importance.toFixed(2)} · Conf ${mem.confidence.toFixed(2)} · Trust ${mem.trust_level}`,
+        ...formatMetaGrid(
+          [
+            `Scope: ${mem.scope}`,
+            `Type: ${mem.type}`,
+            `ID: [mem:${shortId}]`,
+            `Importance: ${mem.importance.toFixed(2)}`,
+            `Confidence: ${mem.confidence.toFixed(2)}`,
+            `Trust: ${mem.trust_level}`,
+          ],
+          wrapWidth,
+          3,
+          colSep,
+        ),
+      );
+    } else if (wrapWidth >= 36) {
+      lines.push(
+        ...formatMetaGrid(
+          [
+            `Scope: ${mem.scope}`,
+            `Type: ${mem.type}`,
+            `Importance: ${mem.importance.toFixed(2)}`,
+            `Confidence: ${mem.confidence.toFixed(2)}`,
+            `Trust: ${mem.trust_level}`,
+            `ID: [mem:${shortId}]`,
+          ],
+          wrapWidth,
+          2,
+          colSep,
+        ),
       );
     } else {
-      lines.push(`Scope: ${mem.scope}  |  Type: ${mem.type}  |  [mem:${shortId}]`);
       lines.push(
-        `Importance: ${mem.importance.toFixed(2)}  |  Confidence: ${mem.confidence.toFixed(2)}  |  Trust: ${mem.trust_level}`,
+        ...formatMetaGrid(
+          [
+            `Scope: ${mem.scope}`,
+            `Type: ${mem.type}`,
+            `ID: [mem:${shortId}]`,
+            `Importance: ${mem.importance.toFixed(2)}`,
+            `Confidence: ${mem.confidence.toFixed(2)}`,
+            `Trust: ${mem.trust_level}`,
+          ],
+          wrapWidth,
+          1,
+          colSep,
+        ),
       );
     }
     if (mem.key) {
