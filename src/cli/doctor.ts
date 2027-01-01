@@ -7,7 +7,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir as osHomedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -85,11 +85,17 @@ export interface CommandResult {
   error?: string;
 }
 
+export interface DirEntry {
+  name: string;
+  isDirectory: boolean;
+}
+
 export interface DoctorDeps {
   runCommand: (command: string, args: string[], timeoutMs?: number) => CommandResult;
   findExecutable: (command: string) => string | undefined;
   isExecutable: (filePath: string) => boolean;
   exists: (filePath: string) => boolean;
+  listDir: (dirPath: string) => DirEntry[];
   readInstalledConfig: (configPath: string) => InstalledConfigValues | null;
   getStatus: (options: StatusOptions) => StatusResult;
   env: Record<string, string | undefined>;
@@ -110,19 +116,10 @@ interface ServiceStatusPayload {
   log_path?: unknown;
 }
 
-interface DuckDbExtensionRow {
-  extension_name?: unknown;
-  installed?: unknown;
-  loaded?: unknown;
-}
-
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const SMOKE_TIMEOUT_MS = 15_000;
 const VERSION_TIMEOUT_MS = 5_000;
-
-export const DUCKDB_EXTENSIONS_SQL =
-  "SELECT extension_name, installed, loaded FROM duckdb_extensions() " +
-  "WHERE extension_name IN ('fts', 'quack') ORDER BY extension_name";
+const MAX_EXTENSION_SCAN_DEPTH = 4;
 
 const REQUIRED_DUCKDB_EXTENSIONS = ["fts", "quack"] as const;
 
@@ -144,6 +141,11 @@ export function defaultDoctorDeps(): DoctorDeps {
     findExecutable: findExecutableOnPath,
     isExecutable: isExecutableFile,
     exists: existsSync,
+    listDir: (dirPath) =>
+      readdirSync(dirPath, { withFileTypes: true }).map((entry) => ({
+        name: entry.name,
+        isDirectory: entry.isDirectory(),
+      })),
     readInstalledConfig,
     getStatus: statusExtension,
     env: process.env,
@@ -586,117 +588,82 @@ function checkServer(
   };
 }
 
+function findDuckDbExtensionsOnDisk(extDir: string, deps: DoctorDeps): Set<string> {
+  const found = new Set<string>();
+  if (!deps.exists(extDir)) {
+    return found;
+  }
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > MAX_EXTENSION_SCAN_DEPTH || found.size === REQUIRED_DUCKDB_EXTENSIONS.length) {
+      return;
+    }
+    let entries: DirEntry[];
+    try {
+      entries = deps.listDir(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory) {
+        if (depth < MAX_EXTENSION_SCAN_DEPTH) {
+          walk(join(dir, entry.name), depth + 1);
+        }
+      } else {
+        for (const extName of REQUIRED_DUCKDB_EXTENSIONS) {
+          if (entry.name === `${extName}.duckdb_extension`) {
+            found.add(extName);
+          }
+        }
+      }
+    }
+  };
+
+  walk(extDir, 0);
+  return found;
+}
+
 function checkDuckDbExtensions(
-  memPath: string | null,
-  home: string,
-  port: number,
+  homeDir: string,
   serverReachable: boolean,
-  serviceInfo: { supported: boolean; installed: boolean },
   memCmd: (subcommand: string) => string,
   deps: DoctorDeps,
 ): DoctorCheck {
-  if (!memPath) {
+  const rawExtDir = deps.env.DUCKDB_EXTENSION_DIRECTORY || join(homeDir, ".duckdb", "extensions");
+  const extDir = resolve(expandTildeWithHome(rawExtDir, homeDir));
+  const found = findDuckDbExtensionsOnDisk(extDir, deps);
+  const missing = REQUIRED_DUCKDB_EXTENSIONS.filter((name) => !found.has(name));
+
+  // `mem serve` loads fts and quack before disabling external access, so duckdb_extensions()
+  // cannot scan the extension cache over `mem sql`. A passing live smoke check guarantees both
+  // extensions are loaded.
+  if (serverReachable) {
     return {
       id: "duckdb_extensions",
       name: "DuckDB extensions (fts, quack)",
-      status: "warn",
-      detail: "skipped (mem executable not found)",
-      remediation: "Install agent-memory or pass --mem <path>",
+      status: "pass",
+      detail:
+        missing.length === 0
+          ? "fts and quack loaded (verified via live mem serve and local cache)"
+          : "fts and quack loaded (verified via live mem serve)",
     };
   }
 
-  if (!serverReachable) {
-    const startHint = serviceInfo.installed
-      ? `${memCmd("service start")} or ${memCmd("init")}`
-      : `${memCmd("serve")} or ${memCmd("init")}`;
+  if (missing.length === 0) {
     return {
       id: "duckdb_extensions",
       name: "DuckDB extensions (fts, quack)",
-      status: "warn",
-      detail: "cannot verify fts and quack while mem serve is unreachable",
-      remediation: startHint,
-    };
-  }
-
-  const res = deps.runCommand(memPath, [
-    ...memRootArgs(home, port),
-    "sql",
-    "--json",
-    DUCKDB_EXTENSIONS_SQL,
-  ]);
-  if (res.exitCode !== 0) {
-    return {
-      id: "duckdb_extensions",
-      name: "DuckDB extensions (fts, quack)",
-      status: "warn",
-      detail: `could not query duckdb_extensions(): ${shortError(res)}`,
-      remediation: `${memCmd("serve")} or ${memCmd("init")}`,
-    };
-  }
-
-  let rows: DuckDbExtensionRow[];
-  try {
-    const parsed = JSON.parse(res.stdout) as unknown;
-    if (!Array.isArray(parsed)) {
-      throw new Error("expected JSON array");
-    }
-    rows = parsed as DuckDbExtensionRow[];
-  } catch {
-    return {
-      id: "duckdb_extensions",
-      name: "DuckDB extensions (fts, quack)",
-      status: "warn",
-      detail: "could not parse JSON output from `mem sql --json`",
-      remediation: memCmd("smoke --live"),
-    };
-  }
-
-  const byName = new Map<string, { installed: boolean; loaded: boolean }>();
-  for (const row of rows) {
-    if (typeof row?.extension_name === "string") {
-      byName.set(row.extension_name, {
-        installed: row.installed === true,
-        loaded: row.loaded === true,
-      });
-    }
-  }
-
-  const missingOrUninstalled: string[] = [];
-  const installedNotLoaded: string[] = [];
-  for (const name of REQUIRED_DUCKDB_EXTENSIONS) {
-    const state = byName.get(name);
-    if (!state || !state.installed) {
-      missingOrUninstalled.push(name);
-    } else if (!state.loaded) {
-      installedNotLoaded.push(name);
-    }
-  }
-
-  if (missingOrUninstalled.length > 0) {
-    return {
-      id: "duckdb_extensions",
-      name: "DuckDB extensions (fts, quack)",
-      status: "fail",
-      detail: `missing or not installed: ${missingOrUninstalled.join(", ")}`,
-      remediation: memCmd("init"),
-    };
-  }
-
-  if (installedNotLoaded.length > 0) {
-    return {
-      id: "duckdb_extensions",
-      name: "DuckDB extensions (fts, quack)",
-      status: "warn",
-      detail: `installed but not loaded: ${installedNotLoaded.join(", ")}`,
-      remediation: serviceInfo.installed ? memCmd("service restart") : memCmd("serve"),
+      status: "pass",
+      detail: `fts and quack installed on disk (${extDir})`,
     };
   }
 
   return {
     id: "duckdb_extensions",
     name: "DuckDB extensions (fts, quack)",
-    status: "pass",
-    detail: "fts and quack installed and loaded",
+    status: "warn",
+    detail: `missing local DuckDB extension(s): ${missing.join(", ")} (checked ${extDir})`,
+    remediation: memCmd("init"),
   };
 }
 
@@ -846,10 +813,14 @@ function checkExtensionAndLegacy(
   statusResult: StatusResult,
   extensionsDir: string,
   explicitDir: string | undefined,
+  memCmd: (subcommand: string) => string,
 ): { extensionCheck: DoctorCheck; legacyCheck: DoctorCheck } {
   const installFix = explicitDir
     ? `corvus install --dir ${shellQuote(extensionsDir)}`
     : "corvus install";
+  const legacyUninstallFix = explicitDir
+    ? `${memCmd("extension uninstall")} --dir ${shellQuote(extensionsDir)}`
+    : memCmd("extension uninstall");
 
   let extensionCheck: DoctorCheck;
   if (!statusResult.installed) {
@@ -890,7 +861,7 @@ function checkExtensionAndLegacy(
         name: "Legacy extension conflict",
         status: "warn",
         detail: `legacy ${LEGACY_EXTENSION_DIR_NAME} extension found at ${statusResult.siblingConflict} (may cause duplicate session capture)`,
-        remediation: "mem extension uninstall",
+        remediation: legacyUninstallFix,
       }
     : {
         id: "legacy_conflict",
@@ -926,21 +897,14 @@ export function runDoctor(
   const ledgerCheck = checkLedger(home, memCmd, deps);
   const serviceInfo = checkService(memPath, home, port, memCmd, deps);
   const serverInfo = checkServer(memPath, home, port, serviceInfo, memCmd, deps);
-  const duckdbCheck = checkDuckDbExtensions(
-    memPath,
-    home,
-    port,
-    serverInfo.reachable,
-    serviceInfo,
-    memCmd,
-    deps,
-  );
+  const duckdbCheck = checkDuckDbExtensions(homeDir, serverInfo.reachable, memCmd, deps);
   const spoolCheck = checkSpool(memPath, home, port, memCmd, deps);
   const statusResult = deps.getStatus({ dir: extensionsDir });
   const { extensionCheck, legacyCheck } = checkExtensionAndLegacy(
     statusResult,
     extensionsDir,
     options.dir,
+    memCmd,
   );
 
   const checks: DoctorCheck[] = [
