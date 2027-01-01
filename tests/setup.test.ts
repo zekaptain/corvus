@@ -169,13 +169,13 @@ function createHarness(initial: Partial<FakeSetupState> = {}) {
       command === FAKE_UV &&
       args[0] === "tool" &&
       args[1] === "install" &&
-      args[2] === "agent-memory"
+      args[2] === "nucifraga"
     ) {
       state.hasMemLocal = true;
-      return { exitCode: 0, stdout: "Installed agent-memory\n", stderr: "" };
+      return { exitCode: 0, stdout: "Installed nucifraga\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("init")) {
       state.hasLedger = true;
@@ -350,7 +350,7 @@ describe("corvus setup", () => {
       expect(result.mem).toBe(FAKE_MEM);
       expect(h.shellCalls).toHaveLength(1);
       expect(h.shellCalls[0]).toMatch(/astral\.sh\/uv\/install\.sh/);
-      expect(h.calls.some((c) => c.includes("uv tool install agent-memory"))).toBe(true);
+      expect(h.calls.some((c) => c.includes("uv tool install nucifraga"))).toBe(true);
       expect(h.calls.some((c) => c.includes("init"))).toBe(true);
       expect(h.calls.some((c) => c.includes("service install"))).toBe(true);
       expect(h.calls.some((c) => c.includes("service start"))).toBe(true);
@@ -443,7 +443,7 @@ describe("corvus setup", () => {
       expect(rUv.exitCode).toBe(0);
       expect(declineUv.shellCalls).toHaveLength(0);
       expect(declineUv.out.join("\n")).toMatch(/astral\.sh\/uv\/install\.sh/);
-      expect(declineUv.out.join("\n")).toMatch(/uv tool install agent-memory/);
+      expect(declineUv.out.join("\n")).toMatch(/uv tool install nucifraga/);
 
       const declineMem = createHarness({
         isTTY: true,
@@ -454,7 +454,7 @@ describe("corvus setup", () => {
       const rMem = await runSetup({ dir: FAKE_EXT_DIR }, declineMem.deps);
       expect(rMem.exitCode).toBe(0);
       expect(declineMem.calls.some((c) => c.includes("tool install"))).toBe(false);
-      expect(declineMem.out.join("\n")).toMatch(/uv tool install agent-memory/);
+      expect(declineMem.out.join("\n")).toMatch(/uv tool install nucifraga/);
 
       const nonTty = createHarness({
         isTTY: false,

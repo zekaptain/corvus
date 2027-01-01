@@ -1,9 +1,9 @@
 /**
- * Guided, idempotent 6-step setup command for Corvus + agent-memory (`mem`).
+ * Guided, idempotent 6-step setup command for Corvus + nucifraga (`mem`).
  *
  * Orchestrates:
  *   1. omp detection
- *   2. mem detection (or uv bootstrap + `uv tool install agent-memory`)
+ *   2. mem detection (or uv bootstrap + `uv tool install nucifraga`)
  *   3. ledger initialization (`mem init`)
  *   4. OS background service install/start + `mem smoke --live` verification
  *   5. unmodified legacy `agent-memory` sibling cleanup (`mem extension uninstall`)
@@ -526,7 +526,7 @@ export async function runSetup(
   });
 
   // Step 2: mem (and uv bootstrap if needed)
-  ui.step(2, TOTAL_STEPS, "Checking agent-memory CLI (mem)");
+  ui.step(2, TOTAL_STEPS, "Checking nucifraga CLI (mem)");
   const initialMem = locateExistingMem(options.mem, installedCfg, deps, homeDir, (msg) =>
     ui.warn(msg),
   );
@@ -551,21 +551,21 @@ export async function runSetup(
     if (!uvPath) {
       if (dryRun) {
         ui.info(`[dry-run] Would prompt to install uv: ${UV_INSTALL_SCRIPT}`);
-        ui.info("[dry-run] Would run: uv tool install agent-memory");
+        ui.info("[dry-run] Would run: uv tool install nucifraga");
         steps.push({
           id: "mem",
           status: "planned",
-          detail: "would install uv and run `uv tool install agent-memory`",
+          detail: "would install uv and run `uv tool install nucifraga`",
         });
       } else {
         const installUv = await ui.confirm(
-          "uv is required to install agent-memory. Install uv now?",
+          "uv is required to install nucifraga. Install uv now?",
           deps.isTTY || yes,
         );
         if (!installUv) {
           ui.warn("Skipped uv installation. Install manually and re-run `corvus setup`:");
           ui.info(`  ${UV_INSTALL_SCRIPT}`);
-          ui.info("  uv tool install agent-memory");
+          ui.info("  uv tool install nucifraga");
           steps.push({ id: "mem", status: "skipped", detail: "user declined uv installation" });
           return makeResult({
             ...baseResult(null),
@@ -597,24 +597,24 @@ export async function runSetup(
 
     if (!memPath && uvPath) {
       if (dryRun) {
-        ui.info(`[dry-run] Would run: ${shellQuote(uvPath)} tool install agent-memory`);
+        ui.info(`[dry-run] Would run: ${shellQuote(uvPath)} tool install nucifraga`);
         steps.push({
           id: "mem",
           status: "planned",
-          detail: `would run \`${uvPath} tool install agent-memory\``,
+          detail: `would run \`${uvPath} tool install nucifraga\``,
         });
       } else {
         const installMem = await ui.confirm(
-          "agent-memory (`mem`) is not installed. Run `uv tool install agent-memory`?",
+          "nucifraga (`mem`) is not installed. Run `uv tool install nucifraga`?",
           deps.isTTY || yes,
         );
         if (!installMem) {
-          ui.warn("Skipped agent-memory installation. Install manually and re-run `corvus setup`:");
-          ui.info("  uv tool install agent-memory");
+          ui.warn("Skipped nucifraga installation. Install manually and re-run `corvus setup`:");
+          ui.info("  uv tool install nucifraga");
           steps.push({
             id: "mem",
             status: "skipped",
-            detail: "user declined agent-memory installation",
+            detail: "user declined nucifraga installation",
           });
           return makeResult({
             ...baseResult(null),
@@ -622,34 +622,30 @@ export async function runSetup(
           });
         }
         const memInstallRes = ui.runWithSpinner(
-          "Installing agent-memory",
+          "Installing nucifraga",
           uvPath,
-          ["tool", "install", "agent-memory"],
+          ["tool", "install", "nucifraga"],
           () =>
-            deps.runCommand(
-              uvPath as string,
-              ["tool", "install", "agent-memory"],
-              INSTALL_TIMEOUT_MS,
-            ),
+            deps.runCommand(uvPath as string, ["tool", "install", "nucifraga"], INSTALL_TIMEOUT_MS),
         );
         if (memInstallRes.exitCode !== 0) {
-          ui.error(`Failed to install agent-memory: ${shortError(memInstallRes)}`);
+          ui.error(`Failed to install nucifraga: ${shortError(memInstallRes)}`);
           steps.push({
             id: "mem",
             status: "fail",
-            detail: `uv tool install agent-memory failed: ${shortError(memInstallRes)}`,
+            detail: `uv tool install nucifraga failed: ${shortError(memInstallRes)}`,
           });
           return makeResult({ ...baseResult(null), exitCode: 1 });
         }
         memPath = locateExistingMem(undefined, null, deps, homeDir, (msg) => ui.warn(msg)).memPath;
         if (!memPath) {
           ui.error(
-            "agent-memory installed, but `mem` was not found on PATH, ~/.local/bin/mem, or Homebrew dirs.",
+            "nucifraga installed, but `mem` was not found on PATH, ~/.local/bin/mem, or Homebrew dirs.",
           );
           steps.push({ id: "mem", status: "fail", detail: "mem not found after install" });
           return makeResult({ ...baseResult(null), exitCode: 1 });
         }
-        ui.success(`Installed agent-memory at ${memPath}`);
+        ui.success(`Installed nucifraga at ${memPath}`);
         steps.push({ id: "mem", status: "done", detail: `installed ${memPath}` });
       }
     }
@@ -726,9 +722,7 @@ export async function runSetup(
             detail: "mem service unsupported; server reachable manually",
           });
         } else {
-          ui.warn(
-            `mem serve is not reachable. Upgrade agent-memory or run \`${memCmd("serve")}\`.`,
-          );
+          ui.warn(`mem serve is not reachable. Upgrade nucifraga or run \`${memCmd("serve")}\`.`);
           steps.push({
             id: "service",
             status: "warn",

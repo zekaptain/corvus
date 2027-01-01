@@ -179,7 +179,7 @@ describe("scripts/render-homebrew-formula.ts", () => {
     expect(formula).toMatch(/class Corvus < Formula/);
     expect(formula).toMatch(/license "Apache-2\.0"/);
     expect(formula).toMatch(/depends_on "gum"/);
-    expect(formula).toMatch(/depends_on "zekaptain\/tap\/agent-memory"/);
+    expect(formula).toMatch(/depends_on "zekaptain\/tap\/nucifraga"/);
     expect(formula).toMatch(/releases\/download\/v0\.1\.0\/corvus-darwin-arm64/);
     expect(formula).toMatch(new RegExp(`sha256 "${s1}"`));
     expect(formula).toMatch(new RegExp(`sha256 "${s2}"`));

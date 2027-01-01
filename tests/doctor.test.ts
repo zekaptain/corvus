@@ -90,7 +90,7 @@ function createFakeDeps(
       return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("service") && args.includes("status")) {
       return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };
@@ -157,7 +157,7 @@ function makeUnreachableHandler(serviceOverrides: Record<string, unknown>) {
       return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("service")) {
       return {
@@ -182,7 +182,7 @@ function makeSpoolHandler(spoolStdout: string) {
       return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("service")) {
       return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };
@@ -214,7 +214,7 @@ describe("corvus doctor", () => {
         "legacy_conflict",
       ]);
       expect.soft(checkById(report, "omp").detail).toMatch(/omp 1\.4\.0/);
-      expect.soft(checkById(report, "mem").detail).toMatch(/agent-memory 0\.1\.0/);
+      expect.soft(checkById(report, "mem").detail).toMatch(/nucifraga 0\.1\.0/);
       expect
         .soft(checkById(report, "duckdb_extensions").detail)
         .toMatch(/verified via live mem serve/);
@@ -287,7 +287,7 @@ describe("corvus doctor", () => {
               return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
             }
             if (args[0] === "--version") {
-              return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+              return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
             }
             if (args.includes("service")) {
               return { exitCode: 2, stdout: "", stderr: "Error: No such command 'service'.\n" };
@@ -483,6 +483,7 @@ describe("corvus doctor", () => {
       expect(json.ok).toBe(false);
       expect.soft(checkById(json, "omp").status).toBe("fail");
       expect.soft(checkById(json, "mem").status).toBe("fail");
+      expect.soft(checkById(json, "mem").remediation ?? "").toMatch(/uv tool install nucifraga/);
       expect.soft(checkById(json, "ledger").status).toBe("fail");
       expect
         .soft(checkById(json, "ledger").remediation)

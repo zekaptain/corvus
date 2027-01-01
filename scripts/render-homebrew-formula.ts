@@ -56,13 +56,13 @@ export function renderHomebrewFormula(options: {
   const base = `https://github.com/${repo}/releases/download/v${version}`;
 
   return `class Corvus < Formula
-  desc "Standalone omp (oh-my-pi) memory extension backed by agent-memory"
+  desc "Standalone omp (oh-my-pi) memory extension backed by nucifraga"
   homepage "https://github.com/${repo}"
   version "${version}"
   license "Apache-2.0"
 
   depends_on "gum"
-  depends_on "zekaptain/tap/agent-memory"
+  depends_on "zekaptain/tap/nucifraga"
 
   on_macos do
     on_arm do
