@@ -52,12 +52,26 @@ bun run ci
 
 ```sh
 bun run src/cli/index.ts install [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--spool-only] \
+  [--preset full|capture-only] \
   [--[no-]session-start-injection] [--session-start-max-chars N] [--session-start-max-items N] [--session-start-timeout-ms N] \
   [--[no-]per-turn-recall] [--per-turn-recall-max-chars N] [--per-turn-recall-max-items N] [--per-turn-recall-timeout-ms N] \
   [--[no-]auto-capture]
-bun run src/cli/index.ts status [--dir PATH] [--json]
+bun run src/cli/index.ts status [--dir PATH] [--preset full|capture-only] [--json]
+bun run src/cli/index.ts doctor [--dir PATH] [--mem PATH] [--home PATH] [--port PORT] [--json]
 bun run src/cli/index.ts uninstall [--dir PATH]
 ```
+
+Presets on `corvus install` (and `corvus status` comparison):
+- `--preset full` enables `sessionStartInjection`, `perTurnRecall`, and `autoCapture`.
+- `--preset capture-only` disables all three.
+- Omitting `--preset` on `corvus install` keeps the existing all-off defaults.
+- Explicit `--[no-]*` flags always override `--preset` regardless of argument order.
+
+`corvus doctor` checks `omp`, `mem`, ledger initialization, DuckDB extensions (`fts`, `quack`),
+`mem service` status (when supported by `mem`), `mem serve` reachability (`mem smoke --live`),
+spool queue counts (`mem spool status`), Corvus extension manifest integrity, and legacy
+`agent-memory` sibling conflicts. It prints exact remediation commands for every warning or
+failure, supports `--json`, and exits `0` when no check fails (`1` if any check fails).
 
 ## License
 

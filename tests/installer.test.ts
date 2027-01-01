@@ -904,6 +904,164 @@ await new Promise((r) => setTimeout(r, 120));
     assert.equal(readFileSync(join(target, CONFIG_FILE_NAME), "utf8"), beforeConfig);
     assert.equal(cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir]).code, 0);
   });
+
+  it("supports --preset full and capture-only with order-independent flag overrides", () => {
+    const cli = createTestCli();
+    const target = join(extDir, MANAGED_EXTENSION_DIR_NAME);
+    const readCfg = () =>
+      JSON.parse(readFileSync(join(target, CONFIG_FILE_NAME), "utf8")) as Record<string, unknown>;
+
+    // Default install without --preset keeps all three opt-in features off
+    const defaultInst = cli(["install", "--dir", extDir, "--mem", memBin, "--home", homeDir]);
+    assert.equal(defaultInst.code, 0, defaultInst.stderr);
+    assert.equal(readCfg().sessionStartInjection, false);
+    assert.equal(readCfg().perTurnRecall, false);
+    assert.equal(readCfg().autoCapture, false);
+
+    // --preset full turns all three on
+    const fullInst = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--preset",
+      "full",
+    ]);
+    assert.equal(fullInst.code, 0, fullInst.stderr);
+    assert.equal(readCfg().sessionStartInjection, true);
+    assert.equal(readCfg().perTurnRecall, true);
+    assert.equal(readCfg().autoCapture, true);
+
+    // status --preset full matches; status --preset capture-only reports config diff
+    assert.equal(
+      cli(["status", "--dir", extDir, "--mem", memBin, "--home", homeDir, "--preset", "full"]).code,
+      0,
+    );
+    const diffStatus = cli([
+      "status",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--preset",
+      "capture-only",
+    ]);
+    assert.equal(diffStatus.code, 1);
+    assert.match(diffStatus.stdout, /config\.json\s+differs/);
+
+    // Explicit flag AFTER --preset overrides preset
+    const afterOverride = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--preset",
+      "full",
+      "--no-auto-capture",
+    ]);
+    assert.equal(afterOverride.code, 0, afterOverride.stderr);
+    assert.equal(readCfg().sessionStartInjection, true);
+    assert.equal(readCfg().perTurnRecall, true);
+    assert.equal(readCfg().autoCapture, false);
+
+    // Explicit flag BEFORE --preset overrides preset identically
+    const beforeOverride = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--no-auto-capture",
+      "--preset=full",
+    ]);
+    assert.equal(beforeOverride.code, 0, beforeOverride.stderr);
+    assert.match(beforeOverride.stdout, /already installed.*nothing to change/);
+    assert.equal(readCfg().sessionStartInjection, true);
+    assert.equal(readCfg().perTurnRecall, true);
+    assert.equal(readCfg().autoCapture, false);
+
+    // --preset capture-only disables all three, and explicit flags override in either order
+    const captureOnly = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--per-turn-recall",
+      "--preset",
+      "capture-only",
+    ]);
+    assert.equal(captureOnly.code, 0, captureOnly.stderr);
+    assert.equal(readCfg().sessionStartInjection, false);
+    assert.equal(readCfg().perTurnRecall, true);
+    assert.equal(readCfg().autoCapture, false);
+
+    const captureOnlyAllOff = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--preset",
+      "capture-only",
+    ]);
+    assert.equal(captureOnlyAllOff.code, 0, captureOnlyAllOff.stderr);
+    assert.equal(readCfg().sessionStartInjection, false);
+    assert.equal(readCfg().perTurnRecall, false);
+    assert.equal(readCfg().autoCapture, false);
+
+    // Unknown preset fails cleanly on CLI and programmatic API
+    const badInstall = cli([
+      "install",
+      "--dir",
+      extDir,
+      "--mem",
+      memBin,
+      "--home",
+      homeDir,
+      "--preset",
+      "unknown",
+    ]);
+    assert.equal(badInstall.code, 1);
+    assert.match(badInstall.stderr, /invalid --preset unknown/);
+
+    const badStatus = cli(["status", "--dir", extDir, "--preset", "invalid"]);
+    assert.equal(badStatus.code, 1);
+    assert.match(badStatus.stderr, /invalid --preset invalid/);
+
+    const badUninstall = cli(["uninstall", "--dir", extDir, "--preset", "full"]);
+    assert.equal(badUninstall.code, 1);
+    assert.match(badUninstall.stderr, /uninstall accepts only --dir/);
+
+    assert.throws(
+      () =>
+        installExtension({
+          dir: extDir,
+          mem: memBin,
+          home: homeDir,
+          preset: "bogus" as "full",
+        }),
+      /invalid --preset bogus/,
+    );
+    assert.throws(
+      () => statusExtension({ dir: extDir, preset: "bogus" as "full" }),
+      /invalid --preset bogus/,
+    );
+  });
 });
 
 describe("corvus extension config module", () => {
