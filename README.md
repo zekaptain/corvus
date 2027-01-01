@@ -1,11 +1,11 @@
 # corvus
 
-Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agent-memory` (`mem`).
+Standalone TypeScript memory extension for [omp](https://omp.sh) backed by [nucifraga](https://github.com/zekaptain/nucifraga) (`mem`, formerly `agent-memory`).
 
 ## What is included
 
 - **Session capture extension** (`src/extension/`): Maps omp lifecycle, message, tool, compaction,
-  subagent, switch, fork, and branch hook events to `agent-memory` schema v1 capture records and
+  subagent, switch, fork, and branch hook events to `nucifraga` schema v1 capture records and
   streams them non-blockingly to `mem records`.
 - **Consolidated 4-tool memory surface** (`src/extension/`): Registers `memory_search`,
   `memory_inspect`, `memory_write`, and `memory_review` over `mem bridge` (approval remains
@@ -36,7 +36,7 @@ Standalone TypeScript memory extension for [omp](https://omp.sh) backed by `agen
 ## Requirements
 
 - [Bun](https://bun.sh) (for development, typechecking, linting, and running tests/CLI)
-- An initialized `agent-memory` installation providing the `mem` CLI
+- An initialized `nucifraga` installation providing the `mem` CLI
 
 ## Development
 

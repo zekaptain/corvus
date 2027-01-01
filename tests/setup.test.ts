@@ -177,7 +177,7 @@ function createHarness(initial: Partial<FakeSetupState> = {}) {
       return { exitCode: 0, stdout: "Installed nucifraga\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("init")) {
       state.hasLedger = true;

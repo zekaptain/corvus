@@ -90,7 +90,7 @@ function createFakeDeps(
       return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
     }
     if (args[0] === "--version") {
-      return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+      return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
     }
     if (args.includes("service") && args.includes("status")) {
       return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };
@@ -172,7 +172,7 @@ describe("corvus doctor", () => {
       ],
     );
     assert.match(checkById(report, "omp").detail, /omp 1\.4\.0/);
-    assert.match(checkById(report, "mem").detail, /agent-memory 0\.1\.0/);
+    assert.match(checkById(report, "mem").detail, /nucifraga 0\.1\.0/);
     assert.match(checkById(report, "duckdb_extensions").detail, /verified via live mem serve/);
     assert.match(checkById(report, "service").detail, /pid 12345/);
     assert.match(checkById(report, "server").detail, /9\/9 checks passed/);
@@ -201,7 +201,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return { exitCode: 2, stdout: "", stderr: "Error: No such command 'service'.\n" };
@@ -389,7 +389,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return {
@@ -450,7 +450,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return {
@@ -502,7 +502,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return {
@@ -574,7 +574,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };
@@ -607,7 +607,7 @@ describe("corvus doctor", () => {
             return { exitCode: 0, stdout: "omp 1.4.0\n", stderr: "" };
           }
           if (args[0] === "--version") {
-            return { exitCode: 0, stdout: "agent-memory 0.1.0\n", stderr: "" };
+            return { exitCode: 0, stdout: "nucifraga 0.1.0\n", stderr: "" };
           }
           if (args.includes("service")) {
             return { exitCode: 0, stdout: healthyServiceJson(), stderr: "" };

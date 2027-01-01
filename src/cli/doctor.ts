@@ -1,5 +1,5 @@
 /**
- * End-to-end health diagnostics for Corvus and agent-memory (`mem`).
+ * End-to-end health diagnostics for Corvus and nucifraga (`mem`).
  *
  * Strictly obeys the package boundary: never opens `memory.duckdb` directly from
  * TypeScript. All ledger inspection goes through filesystem existence checks and
@@ -289,10 +289,10 @@ function checkMem(
         memPath: null,
         check: {
           id: "mem",
-          name: "agent-memory CLI (mem)",
+          name: "nucifraga CLI (mem)",
           status: "fail",
           detail: `${options.mem} is not an executable mem command`,
-          remediation: "Pass a valid executable with --mem <path> or install agent-memory",
+          remediation: "Pass a valid executable with --mem <path> or install nucifraga",
         },
       };
     }
@@ -306,7 +306,7 @@ function checkMem(
         memPath: null,
         check: {
           id: "mem",
-          name: "agent-memory CLI (mem)",
+          name: "nucifraga CLI (mem)",
           status: "fail",
           detail: `${installedCfg.mem} (from Corvus config.json) is not executable`,
           remediation: fixCmd,
@@ -328,11 +328,11 @@ function checkMem(
       memPath: null,
       check: {
         id: "mem",
-        name: "agent-memory CLI (mem)",
+        name: "nucifraga CLI (mem)",
         status: "fail",
         detail:
           "mem executable not found (checked --mem, Corvus config.json, PATH, and ~/.local/bin/mem)",
-        remediation: "Install agent-memory (e.g. `uv tool install nucifraga`) or pass --mem <path>",
+        remediation: "Install nucifraga (e.g. `uv tool install nucifraga`) or pass --mem <path>",
       },
     };
   }
@@ -343,7 +343,7 @@ function checkMem(
       memPath,
       check: {
         id: "mem",
-        name: "agent-memory CLI (mem)",
+        name: "nucifraga CLI (mem)",
         status: "warn",
         detail: `${memPath} (could not read version: ${shortError(versionRes)})`,
         remediation: `${shellQuote(memPath)} --version`,
@@ -355,7 +355,7 @@ function checkMem(
     memPath,
     check: {
       id: "mem",
-      name: "agent-memory CLI (mem)",
+      name: "nucifraga CLI (mem)",
       status: "pass",
       detail: version ? `${memPath} (${version})` : memPath,
     },
@@ -420,7 +420,7 @@ function checkService(
         name: "Background service",
         status: "warn",
         detail: "skipped (mem executable not found)",
-        remediation: "Install agent-memory or pass --mem <path>",
+        remediation: "Install nucifraga or pass --mem <path>",
       },
     };
   }
@@ -436,7 +436,7 @@ function checkService(
           name: "Background service",
           status: "warn",
           detail: "this version of mem does not support `mem service`",
-          remediation: `Upgrade agent-memory for OS service management, or run \`${memCmd("serve")}\``,
+          remediation: `Upgrade nucifraga for OS service management, or run \`${memCmd("serve")}\``,
         },
       };
     }
@@ -545,7 +545,7 @@ function checkServer(
         name: "mem serve reachability",
         status: "warn",
         detail: "skipped (mem executable not found)",
-        remediation: "Install agent-memory or pass --mem <path>",
+        remediation: "Install nucifraga or pass --mem <path>",
       },
     };
   }
@@ -746,7 +746,7 @@ function checkSpool(
       name: "Spool queue",
       status: "warn",
       detail: "skipped (mem executable not found)",
-      remediation: "Install agent-memory or pass --mem <path>",
+      remediation: "Install nucifraga or pass --mem <path>",
     };
   }
 

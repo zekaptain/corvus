@@ -1291,7 +1291,7 @@ export function createGraphView(
           width * 0.5,
           canvasHeight * 0.5 + 3,
           0.5,
-          "Loading active memory atlas from agent-memory...",
+          "Loading active memory atlas from nucifraga...",
           palette.cardText,
           100,
           true,
